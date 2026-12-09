@@ -2,7 +2,7 @@ import Accelerate
 import Foundation
 import Metal
 
-/// Cohere Transcribe 2.0 Nano on the GPU: audio in, text out. Not thread-safe; one transcription at a time.
+/// Cohere Transcribe 2.0 Nano or full model on the GPU: audio in, text out. Not thread-safe; one transcription at a time.
 public final class Engine {
     public enum Mode: String { case verbatim, clean }
     /// Where the encoder runs. The decoder always runs on the GPU.
@@ -59,9 +59,12 @@ public final class Engine {
     public init(folder: URL = Model.defaultFolder, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:],
                 encoder: EncoderBackend = .gpu) throws {
         gpu = try GPU()
-        neural = encoder == .neuralEngine ? try NeuralEncoder(folder: folder) : nil
         model = try Model(device: gpu.device, folder: folder)
         cfg = model.config
+        guard encoder != .neuralEngine || cfg.encoder.dim == 768 else {
+            throw EngineError.badModel("the Neural Engine encoder supports Nano only; use the GPU for the full model")
+        }
+        neural = encoder == .neuralEngine ? try NeuralEncoder(folder: folder) : nil
         detok = try Detokenizer(folder: folder)
 
         maxFrames = Int(Engine.maxClipSeconds * 16000) / cfg.mel.hop + 1
@@ -337,7 +340,7 @@ public final class Engine {
             let ff1Gu, ff1Down, attnQkv, attnO, convPw1, convPw2, ff2Gu, ff2Down: GemmMat
             let attnQn, attnKn, convDwW, convDwB: Int
         }
-        let melFrames, melStats, subConv0, subDw, rmsnorm, qkNormRope96, attnEnc, dwconvSilu, crossKVNormTranspose: MTLComputePipelineState
+        let melFrames, melStats, subConv0, subDw, rmsnorm, qkNormRope, attnEnc, dwconvSilu, crossKVNormTranspose: MTLComputePipelineState
         let melFilters, melWindow: Int
         let subConv0W, subConv0B, subDw1W, subDw1B, subDw2W, subDw2B: Int
         let subPw1, subPw2, subOut: GemmMat
@@ -391,9 +394,9 @@ public final class Engine {
             subConv0: try gpu.pipeline("sub_conv0"),
             subDw: try gpu.pipeline("sub_dw"),
             rmsnorm: try gpu.pipeline("rmsnorm_rows"),
-            qkNormRope96: try gpu.pipeline("qk_norm_rope96"),
-            attnEnc: try gpu.pipeline("attn_enc"),
-            dwconvSilu: try gpu.pipeline("dwconv_silu"),
+            qkNormRope: try gpu.pipeline(encoderKernelNames.normRope),
+            attnEnc: try gpu.pipeline(encoderKernelNames.attention),
+            dwconvSilu: try gpu.pipeline(encoderKernelNames.depthwise),
             crossKVNormTranspose: try gpu.pipeline("cross_kv_norm_transpose"),
             melFilters: model.offset("mel.filters"),
             melWindow: model.offset("mel.window"),
@@ -928,11 +931,11 @@ public final class Engine {
         e.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
     }
 
-    private func normRope96(_ pass: Pass, buf: (MTLBuffer, Int), rows: Int, rowStride: Int, qHeads: Int,
+    private func normRope(_ pass: Pass, buf: (MTLBuffer, Int), rows: Int, rowStride: Int, qHeads: Int,
                             kHeads: Int, qOff: Int, kOff: Int, qwOff: Int, kwOff: Int, rope: Bool, eps: Double) {
         let nsg = 4
-        let e = pass.begin("qk_norm_rope96")
-        e.setComputePipelineState(encRefs.qkNormRope96)
+        let e = pass.begin("qk_norm_rope")
+        e.setComputePipelineState(encRefs.qkNormRope)
         e.setBuffer(buf.0, offset: buf.1, index: 0)
         e.setBuffer(model.buffer, offset: qwOff, index: 1)
         e.setBuffer(model.buffer, offset: kwOff, index: 2)
@@ -1008,7 +1011,7 @@ public final class Engine {
             // self-attention
             rmsnorm(pass, x: x, wOff: l.normSelfAtt, y: xn, rows: T3, D: D, eps: c.eps)
             gemm(pass, "gemm store 2304x768", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
-            normRope96(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
+            normRope(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
                        qwOff: l.attnQn, kwOff: l.attnKn, rope: true, eps: c.eps)
             e = pass.begin("attn_enc")
             e.setComputePipelineState(encRefs.attnEnc)
@@ -1211,6 +1214,13 @@ public final class Engine {
         }
     }
 
+    // Model.check validates the complete Nano/full shape before these pipelines are selected.
+    private var encoderKernelNames: (normRope: String, attention: String, depthwise: String) {
+        cfg.encoder.dim == 768
+            ? ("qk_norm_rope96", "attn_enc", "dwconv_silu")
+            : ("qk_norm_rope160", "attn_enc160", "dwconv_silu1280")
+    }
+
     /// Compiles every pipeline up front so the first transcription doesn't pay for it.
     private func warmPipelines() throws {
         for shape in gemmShapes {
@@ -1224,7 +1234,8 @@ public final class Engine {
                 }
             }
         }
-        for name in ["rmsnorm_rows", "qk_norm_rope96", "attn_enc", "dwconv_silu", "sub_conv0", "sub_dw",
+        let kernels = encoderKernelNames
+        for name in ["rmsnorm_rows", kernels.normRope, kernels.attention, kernels.depthwise, "sub_conv0", "sub_dw",
                      "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",
                      "dec_prep", "dec_self_attn", "dec_self_attn_one", "dec_cross_attn", "dec_next", "dec_embed"] {
             _ = try gpu.pipeline(name)

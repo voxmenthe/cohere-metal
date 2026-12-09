@@ -32,6 +32,9 @@ extension Engine {
             let (text, timing) = try transcribe(audio, mode: mode, language: language)
             return Transcript(text: text, words: [], timing: timing, alignSeconds: 0, alignmentError: nil)
         }
+        guard model.config.encoder.dim == 768 else {
+            throw EngineError.badModel("word timestamps support Nano only; transcribe the full model without timestamps")
+        }
         guard language != "zh" && language != "ja" else {
             throw EngineError.badModel("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
         }

@@ -1,4 +1,4 @@
-// Cohere Transcribe 2.0 Nano: every GPU kernel the engine runs.
+// Cohere Transcribe 2.0 Nano and full model: every GPU kernel the engine runs.
 //
 // Conventions
 //   - Exported weights are fp16, row-major [out, in] (PyTorch's Linear layout). Small vectors (norm weights, biases) are
@@ -993,10 +993,49 @@ kernel void qk_norm_rope96(device half *buf [[buffer(0)]],
 template [[host_name("qk_norm_rope128")]] kernel void qk_norm_rope<128>(device half *, device const float *, device const float *,
     device const float *, device const float *, constant NormRopeParams &, uint2, uint);
 
-// Encoder self-attention (bidirectional), flash-style. qkv: half [T(+32 padding rows), 3D] = q | k | v. out: half [T, D].
-// Grid (ceil(T / 32), heads), 4 simdgroups: each simdgroup owns 8 queries. BK=16 keeps TG memory at 8 KiB (kv 6 KiB +
-// overlapped scores/probs 2 KiB), O is rescaled directly via thread_elements(), and exp2 uses base-2 pre-scaled logits.
-kernel void attn_enc(device const half *qkv [[buffer(0)]],
+// Full encoder: four simdgroups per threadgroup, one 160-wide Q/K head each. The rotate-half
+// partner is 80 dimensions away, so retain the normalized head in per-simdgroup scratch.
+kernel void qk_norm_rope160(device half *buf [[buffer(0)]],
+                            device const float *qw [[buffer(1)]],
+                            device const float *kw [[buffer(2)]],
+                            device const float2 *cosSin [[buffer(3)]],
+                            constant NormRopeParams &p [[buffer(4)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int HD = 160, PER = 5, HALF = 80, NSG = 4;
+    threadgroup float normalized[NSG][HD];
+    const int row = tg.x, h = tg.y * NSG + sg;
+    if (h >= p.qHeads + p.kHeads) return;
+    const bool isQ = h < p.qHeads;
+    device half *v = buf + row * p.rowStride + (isQ ? p.qOff + h * HD : p.kOff + (h - p.qHeads) * HD);
+    device const float *w = isQ ? qw : kw;
+    float x[PER], ss = 0;
+    for (int i = 0; i < PER; ++i) { x[i] = float(v[lane + 32 * i]); ss += x[i] * x[i]; }
+    const float r = rsqrt(simd_sum(ss) / HD + p.eps);
+    for (int i = 0; i < PER; ++i) {
+        const int d = lane + 32 * i;
+        x[i] *= r * w[d];
+        normalized[sg][d] = x[i];
+    }
+    if (p.rope) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < PER; ++i) {
+            const int d = lane + 32 * i;
+            const float2 cs = cosSin[(p.pos0 + row) * HALF + d % HALF];
+            const float partner = d < HALF ? -normalized[sg][d + HALF] : normalized[sg][d - HALF];
+            x[i] = x[i] * cs.x + partner * cs.y;
+        }
+    }
+    for (int i = 0; i < PER; ++i) v[lane + 32 * i] = half(x[i]);
+}
+
+// Encoder self-attention (bidirectional), flash-style. qkv: half [T, 3D] = q | k | v. out: half [T, D].
+// Grid (ceil(T / 32), 8 heads), 4 simdgroups: each owns 8 queries. BK=16 uses 8/12 KiB scratch for HD=96/160,
+// including 2 KiB overlapped scores/probs. O stays fp32; exp2 uses base-2 pre-scaled logits.
+template <int HD>
+kernel void attn_enc_t(device const half *qkv [[buffer(0)]],
                      device half *out [[buffer(1)]],
                      constant int &T [[buffer(2)]],
                      uint2 tg [[threadgroup_position_in_grid]],
@@ -1004,13 +1043,24 @@ kernel void attn_enc(device const half *qkv [[buffer(0)]],
                      uint lane [[thread_index_in_simdgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]])
 {
-    constexpr int HD = 96, D = 768, ST = 3 * D, BK = 16, DT = HD / 8, PER = BK / 4;
+    constexpr int D = 8 * HD, ST = 3 * D, BK = 16, DT = HD / 8, PER = BK / 4;
     const int h = tg.y, q0 = tg.x * 32 + sg * 8;
     threadgroup half kv[32 * HD];
     threadgroup float sp[4][8 * BK];
     threadgroup half *Ks = kv, *Vs = kv + BK * HD;
     simdgroup_half8x8 Q[DT];
-    for (int d = 0; d < DT; ++d) simdgroup_load(Q[d], qkv + size_t(q0) * ST + h * HD + d * 8, ST);
+    if (q0 + 8 <= T) {
+        for (int d = 0; d < DT; ++d) simdgroup_load(Q[d], qkv + size_t(q0) * ST + h * HD + d * 8, ST);
+    } else {
+        // No uninitialized padded queries: stage the final rows in scratch before it becomes K/V.
+        threadgroup half *qs = kv + sg * 8 * HD;
+        for (int i = lane; i < 8 * HD; i += 32) {
+            const int t = q0 + i / HD;
+            qs[i] = t < T ? qkv[size_t(t) * ST + h * HD + i % HD] : half(0);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int d = 0; d < DT; ++d) simdgroup_load(Q[d], qs + d * 8, HD);
+    }
     simdgroup_float8x8 O[DT];
     for (int d = 0; d < DT; ++d) O[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
@@ -1095,15 +1145,19 @@ kernel void attn_enc(device const half *qkv [[buffer(0)]],
     }
 }
 
+template [[host_name("attn_enc")]] kernel void attn_enc_t<96>(device const half *, device half *, constant int &, uint2, uint, uint, uint);
+template [[host_name("attn_enc160")]] kernel void attn_enc_t<160>(device const half *, device half *, constant int &, uint2, uint, uint, uint);
+
 // Depthwise convolution over time (kernel 9, BatchNorm folded in, weights [9][C]), then SiLU. g, y: half [T, C].
-kernel void dwconv_silu(device const half *g [[buffer(0)]],
+template <int C>
+kernel void dwconv_silu_t(device const half *g [[buffer(0)]],
                         device const float *w [[buffer(1)]],
                         device const float *b [[buffer(2)]],
                         device half *y [[buffer(3)]],
                         constant int &T [[buffer(4)]],
                         uint2 gid [[thread_position_in_grid]])
 {
-    constexpr int C = 768, KS = 9, PAD = 4, TW = 4;
+    constexpr int KS = 9, PAD = 4, TW = 4;
     const int c = gid.x, t0 = gid.y * TW;
     if (c >= C || t0 >= T) return;
     const float bc = b[c];
@@ -1131,6 +1185,9 @@ kernel void dwconv_silu(device const half *g [[buffer(0)]],
         win[7] = newest;
     }
 }
+
+template [[host_name("dwconv_silu")]] kernel void dwconv_silu_t<768>(device const half *, device const float *, device const float *, device half *, constant int &, uint2);
+template [[host_name("dwconv_silu1280")]] kernel void dwconv_silu_t<1280>(device const half *, device const float *, device const float *, device half *, constant int &, uint2);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Subsampler: 3x3 stride-2 convolutions over (time, mel), channel-last [time][freq][256].

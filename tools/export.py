@@ -1,13 +1,16 @@
-"""Exports Cohere Transcribe 2.0 Nano for the Metal engine: one weights file, one index, one vocabulary.
+"""Exports pinned Cohere Transcribe 2.0 Nano or full checkpoints for the Metal engine.
 
     export.py [--out DIR]        (default ~/.cache/cohere-metal/nano)
+    export.py --model-dir CohereLabs/cohere-transcribe-2.0 --out /new/full-bundle
 
-Downloads the model from Hugging Face on first use (about 0.9 GB, cached in ~/.cache/huggingface) and writes:
+Downloads the pinned snapshot on first use (about 0.9 GB Nano / 4.3 GB full, cached by Hugging Face).
+The destination must not exist; existing exports are never overwritten. Writes:
   weights.bin   every tensor the engine reads, fp16 (norm weights and the mel tables fp32), each at a 16 KiB boundary
                 so the engine can map the file straight into GPU buffers
   index.json    name -> {offset, shape, dtype}, plus the config values the engine needs
   vocab.json    id -> piece, and the ids of special tokens, for the detokenizer
   alignment.json  the word timestamp head's vocabulary (its own BPE tokenizer, alignment_tokenizer/ on the Hub)
+  manifest.json   source snapshot identity and SHA256 hashes of source assets and bundle files
 
 What changes on the way (all exact up to rounding, checked by reference.py):
   - the conv module's BatchNorm folds into the depthwise convolution before it;
@@ -24,27 +27,79 @@ Needs the packages in tools/requirements.txt.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
-import os
 from pathlib import Path
 
 import numpy as np
 import torch
 
 MODEL_ID = "CohereLabs/cohere-transcribe-2.0-nano"
+REVISIONS = {
+    MODEL_ID: "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
+    "CohereLabs/cohere-transcribe-2.0": "48365bd792a8542f8a833ee468c261106a9dc80d",
+}
 ALIGN = 16384
+
+
+def resolve_snapshot(model_dir: str, revision: str | None, cache_dir: str | None) -> tuple[Path, str, str]:
+    """Resolve every asset to one supported immutable Hub snapshot, never a moving branch."""
+    from huggingface_hub import snapshot_download
+
+    local = Path(model_dir).expanduser()
+    if local.is_dir():
+        snapshot = local.resolve()
+        model_id = snapshot.parent.parent.name.removeprefix("models--").replace("--", "/")
+        if snapshot.parent.name != "snapshots" or model_id not in REVISIONS:
+            raise ValueError("--model-dir must be a supported repo ID or its Hub cache snapshot directory")
+        if revision is not None and revision != snapshot.name:
+            raise ValueError("--revision does not match the local snapshot")
+        revision = snapshot.name
+    else:
+        model_id = model_dir
+        if model_id not in REVISIONS:
+            raise ValueError(f"unsupported model: {model_id}")
+        revision = revision or REVISIONS[model_id]
+    if revision != REVISIONS[model_id]:
+        raise ValueError(f"unsupported revision for {model_id}: expected {REVISIONS[model_id]}")
+    if not local.is_dir():
+        snapshot = Path(snapshot_download(model_id, revision=revision, cache_dir=cache_dir))
+    return snapshot, model_id, revision
+
+
+def permute_subsampler_projection(weight: torch.Tensor) -> torch.Tensor:
+    """Preserve the projection while changing channel-first flattening to channel-last."""
+    if weight.ndim != 2 or weight.shape[1] != 4096:
+        raise ValueError(f"expected subsampler projection [D, 4096], got {tuple(weight.shape)}")
+    rows = weight.shape[0]
+    return weight.reshape(rows, 256, 16).permute(0, 2, 1).reshape(rows, 4096)
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", default=MODEL_ID, help="HF repo id or local snapshot directory")
+    parser.add_argument("--revision", help="immutable supported revision (defaults to the pinned revision for the model)")
+    parser.add_argument("--cache-dir", help="Hugging Face cache directory for a repo ID")
     parser.add_argument("--out", type=Path, default=Path.home() / ".cache/cohere-metal/nano")
     args = parser.parse_args()
+    if args.out.exists():
+        parser.error(f"output already exists; choose a new directory: {args.out}")
+    snapshot, model_id, revision = resolve_snapshot(args.model_dir, args.revision, args.cache_dir)
 
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(args.model_dir, dtype=torch.float32).eval()
-    processor = AutoProcessor.from_pretrained(args.model_dir)
+    model, loading = AutoModelForSpeechSeq2Seq.from_pretrained(
+        snapshot, dtype=torch.float32, local_files_only=True, output_loading_info=True
+    )
+    if any(loading.values()):
+        raise ValueError(f"checkpoint did not load exactly: {loading}")
+    model.eval()
+    processor = AutoProcessor.from_pretrained(snapshot, local_files_only=True)
     sd = {k: v.detach().float() for k, v in model.state_dict().items()}
     enc_cfg, dec_cfg = model.config.encoder_config, model.config.decoder_config
 
@@ -74,9 +129,9 @@ def main() -> None:
     put("sub.dw2.b", sd[p + "layers.5.bias"], "f32")
     put("sub.pw2.w", sd[p + "layers.6.weight"].reshape(256, 256))
     put("sub.pw2.b", sd[p + "layers.6.bias"], "f32")
-    # [768, 4096]. PyTorch flattens (channel, mel_bin) as channel * 16 + bin; the engine keeps activations channel-last,
+    # [D, 4096]. PyTorch flattens (channel, mel_bin) as channel * 16 + bin; the engine keeps activations channel-last,
     # so the columns are reordered to bin * 256 + channel.
-    put("sub.out.w", sd[p + "linear.weight"].reshape(768, 256, 16).permute(0, 2, 1).reshape(768, 4096))
+    put("sub.out.w", permute_subsampler_projection(sd[p + "linear.weight"]))
     put("sub.out.b", sd[p + "linear.bias"], "f32")
 
     # --- encoder blocks
@@ -169,7 +224,7 @@ def main() -> None:
     put("align.cls.b", sd[a + "word_boundary_head.classifier.bias"], "f32")
 
     # --- write
-    args.out.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(parents=True, exist_ok=False)
     index: dict[str, dict] = {}
     offset = 0
     with (args.out / "weights.bin").open("wb") as fh:
@@ -194,8 +249,8 @@ def main() -> None:
             )
             prompts[lang][mode] = ids["decoder_input_ids"][0].tolist()
     config = {
-        "model": MODEL_ID,
-        "revision": Path(model.config._name_or_path).name,
+        "model": model_id,
+        "revision": revision,
         "mel": {"n_fft": fe.n_fft, "hop": fe.hop_length, "win": fe.win_length, "bins": fe.feature_size,
                 "preemphasis": fe.preemphasis, "log_guard": 2.0**-24, "norm_eps": 1e-5,
                 "max_clip_s": fe.max_audio_clip_s, "overlap_s": fe.overlap_chunk_second,
@@ -225,6 +280,17 @@ def main() -> None:
     merges = [m if isinstance(m, list) else m.split(" ") for m in bpe["merges"]]
     (args.out / "alignment.json").write_text(json.dumps({"vocab": bpe["vocab"], "merges": merges, "unk": bpe["unk_token"],
                                                          "blank": blank_id}, ensure_ascii=False))
+    source_files = sorted(
+        path for path in snapshot.rglob("*")
+        if path.is_file() and path.suffix in (".json", ".safetensors", ".jinja")
+    )
+    manifest = {
+        "model": model_id, "revision": revision,
+        "source_sha256": {str(path.relative_to(snapshot)): sha256(path) for path in source_files},
+        "bundle_sha256": {name: sha256(args.out / name) for name in
+                          ("weights.bin", "index.json", "vocab.json", "alignment.json")},
+    }
+    (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"wrote {len(tensors)} tensors, {offset / 2**20:.1f} MiB, to {args.out}")
 
 

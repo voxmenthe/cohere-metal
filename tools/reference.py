@@ -4,13 +4,17 @@
     reference.py dump <wav> <out.npz>    intermediate tensors, to compare with the Metal engine stage by stage
     reference.py stats <manifest>        largest activation per stage over a manifest (fp16 headroom)
 
-Reads ~/.cache/cohere-metal/nano (export.py). Prints token ids and numbers only, never text.
+Reads COHERE_METAL_DIR or --model-folder. Publisher uses the bundle’s immutable revision.
+CPU fp32 arithmetic over exported fp16/fp32 weights, not unrounded source weights.
+Prints token ids and numbers only, never text.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import re
 import sys
 import wave
 from pathlib import Path
@@ -29,7 +33,7 @@ class Weights:
         raw = np.memmap(folder / "weights.bin", dtype=np.uint8, mode="r")
         self.t: dict[str, torch.Tensor] = {}
         for name, e in meta["tensors"].items():
-            dt = np.float16 if e["dtype"] == "f16" else np.float32
+            dt = {"f16": np.float16, "f32": np.float32}[e["dtype"]]
             n = int(np.prod(e["shape"]))
             arr = np.frombuffer(raw, dtype=dt, count=n, offset=e["offset"]).reshape(e["shape"])
             self.t[name] = torch.from_numpy(arr.astype(np.float32))
@@ -40,7 +44,13 @@ class Weights:
 
 def read_wav(path: str) -> np.ndarray:
     with wave.open(path, "rb") as w:
-        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+        if (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getcomptype()) != (1, 2, 16000, "NONE"):
+            raise ValueError("expected uncompressed mono PCM16 16000 Hz WAV")
+        frames = w.getnframes()
+        raw = w.readframes(frames)
+        if frames < 320 or len(raw) != frames * 2:
+            raise ValueError("WAV must contain at least 320 samples and all declared frames")
+        pcm = np.frombuffer(raw, dtype="<i2")
     return pcm.astype(np.float32) / 32768.0
 
 
@@ -120,6 +130,10 @@ def decode(W: Weights, enc: torch.Tensor, prompt: list[int], record: dict | None
         kv = enc @ W[f"dec.{i}.cross.kv.w"].T
         k, v = (t.reshape(S, H, hd).transpose(0, 1) for t in kv.chunk(2, -1))
         cross.append((rms(k, W[f"dec.{i}.cross.kn"], eps), v))
+        if record is not None:
+            record[f"cross{i}.kv"] = kv.clone()
+            record[f"cross{i}.k"] = cross[-1][0].clone()
+            record[f"cross{i}.v"] = v.clone()
     cache_k = [torch.zeros(KV, 0, hd) for _ in range(L)]
     cache_v = [torch.zeros(KV, 0, hd) for _ in range(L)]
     tokens = list(prompt)
@@ -154,9 +168,13 @@ def decode(W: Weights, enc: torch.Tensor, prompt: list[int], record: dict | None
             h = rms(x, W[o + "final_layernorm"], eps) @ W[o + "mlp.gu.w"].T
             g, u = h.chunk(2, -1)
             x = x + (F.silu(g) * u) @ W[o + "mlp.down.w"].T
+        if record is not None:
+            record[f"decoder_last.step{len(tokens) - len(prompt)}"] = x.clone()
         logits = rms(x[-1:], W["dec.norm"], eps) @ W["dec.embed"].T
         if record is not None and "logits0" not in record:
             record["logits0"] = logits[0].clone()
+        if record is not None:
+            record[f"logits.step{len(tokens) - len(prompt)}"] = logits[0].clone()
         nxt = int(logits[0].argmax())
         tokens.append(nxt)
         if nxt == W.config["eos"] or len(tokens) >= W.config["max_length"]:
@@ -165,59 +183,141 @@ def decode(W: Weights, enc: torch.Tensor, prompt: list[int], record: dict | None
         step_in = torch.tensor([nxt])
 
 
-def transcribe_ids(W: Weights, audio: np.ndarray, mode: str = "clean", record: dict | None = None) -> list[int]:
+def prompt_ids(config: dict, mode: str, language: str = "en") -> list[int]:
+    prompts = config["prompts"]
+    if mode in prompts:  # Legacy English-only exports.
+        if language != "en":
+            raise ValueError("legacy flat prompts support English only")
+        return prompts[mode]
+    return prompts[language][mode]
+
+
+def transcribe_ids(W: Weights, audio: np.ndarray, mode: str = "clean", record: dict | None = None,
+                   language: str = "en") -> list[int]:
     feats = mel(W, audio)
     if record is not None:
         record["mel"] = feats.clone()
     enc = encoder(W, feats, record)
     if record is not None:
         record["enc"] = enc.clone()
-    return decode(W, enc, W.config["prompts"][mode], record)
+    return decode(W, enc, prompt_ids(W.config, mode, language), record)
 
 
-def hf_ids(audio: np.ndarray, mode: str) -> list[int]:
-    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+def split_ranges(audio: np.ndarray, config: dict) -> list[tuple[int, int]]:
+    """Publisher/engine quiet-boundary splitter; no skipping, retries or overlap."""
+    c = config["mel"]
+    chunk, context = round(c["max_clip_s"] * 16000), round(c["overlap_s"] * 16000)
+    win = c["min_energy_window"]
+    ranges = []
+    start = 0
+    while start < len(audio):
+        end = min(start + chunk, len(audio))
+        if end < len(audio):
+            search = max(start, end - context)
+            if end - search <= win:
+                end = (search + end) // 2
+            else:
+                offsets = range(search, end - win, win)
+                end = min(offsets, key=lambda i: float(np.mean(audio[i:i + win] ** 2)))
+            end = max(start + 1, end)
+        ranges.append((start, end))
+        start = end
+    return ranges
 
-    global _hf
-    if "_hf" not in globals():
-        mid = "CohereLabs/cohere-transcribe-2.0-nano"
-        _hf = (AutoProcessor.from_pretrained(mid), AutoModelForSpeechSeq2Seq.from_pretrained(mid, dtype=torch.float32).eval())
-        _hf[0].feature_extractor.dither = 0.0
-    proc, model = _hf
-    inputs = proc.apply_transcription_request(audio, language="en", transcript_mode=mode)
-    with torch.inference_mode():
-        out = model.generate(**inputs)
-    return out[0].tolist()
+
+class Publisher:
+    def __init__(self, config: dict, snapshot: Path | None = None) -> None:
+        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+        revision = config["revision"]
+        if not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise ValueError("bundle needs an immutable 40-character publisher revision")
+        if snapshot is not None and snapshot.resolve().name != revision:
+            raise ValueError("snapshot directory must match bundle revision")
+        source = str(snapshot) if snapshot else config["model"]
+        kwargs = {"local_files_only": True} if snapshot else {"revision": revision}
+        self.processor = AutoProcessor.from_pretrained(source, **kwargs)
+        self.processor.feature_extractor.dither = 0.0
+        self.model = AutoModelForSpeechSeq2Seq.from_pretrained(source, dtype=torch.float32, **kwargs).eval().cpu()
+        if self.model.config.encoder_config.hidden_size != config["encoder"]["dim"]:
+            raise ValueError("publisher encoder width differs from bundle")
+        if self.model.config.decoder_config.num_hidden_layers != config["decoder"]["layers"]:
+            raise ValueError("publisher decoder depth differs from bundle")
+
+    def ids(self, audio: np.ndarray, config: dict, mode: str, language: str) -> list[int]:
+        inputs = self.processor.apply_transcription_request(
+            audio, language=None if language == "auto" else language, transcript_mode=mode)
+        if inputs["decoder_input_ids"][0].tolist() != prompt_ids(config, mode, language):
+            raise ValueError("publisher prompt differs from bundle")
+        with torch.inference_mode():
+            out = self.model.generate(**inputs, max_length=config["max_length"], do_sample=False)
+        return out[0].tolist()
 
 
 def main() -> int:
-    cmd, *rest = sys.argv[1:]
-    W = Weights()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-folder", type=Path, default=DIR)
+    parser.add_argument("--snapshot", type=Path, help="local pinned publisher snapshot; must match bundle revision")
+    parser.add_argument("--mode", choices=("clean", "verbatim"), default="clean")
+    parser.add_argument("--language", default="en")
+    parser.add_argument("--threads", type=int, default=8)
+    sub = parser.add_subparsers(dest="command", required=True)
+    check = sub.add_parser("check")
+    check.add_argument("wav", nargs="+")
+    check.add_argument("--json", type=Path)
+    dump = sub.add_parser("dump")
+    dump.add_argument("wav")
+    dump.add_argument("out", type=Path)
+    stats = sub.add_parser("stats")
+    stats.add_argument("manifest", type=Path)
+    stats.add_argument("limit", nargs="?", type=int)
+    args = parser.parse_args()
+    torch.set_num_threads(args.threads)
     torch.set_grad_enabled(False)
-    if cmd == "check":
-        same = 0
-        for path in rest:
+    W = Weights(args.model_folder)
+    if args.command == "check":
+        publisher = Publisher(W.config, args.snapshot)
+        results = []
+        for path in args.wav:
             audio = read_wav(path)
-            ours = transcribe_ids(W, audio)
-            theirs = hf_ids(audio, "clean")
-            # HF output starts with the prompt too; compare the generated part
-            match = ours == theirs[: len(ours)] and len(theirs) == len(ours)
-            same += match
-            print(f"{Path(path).name}: {'same' if match else 'DIFFERENT'} ({len(ours)} vs {len(theirs)} tokens)")
-        print(f"{same}/{len(rest)} identical")
-    elif cmd == "dump":
-        rec: dict = {}
-        ids = transcribe_ids(W, read_wav(rest[0]), "clean", rec)
-        np.savez(rest[1], ids=np.array(ids), **{k: v.numpy() for k, v in rec.items()})
-        print(f"dumped {len(rec)} tensors, {len(ids)} tokens")
-    elif cmd == "stats":
-        peaks: dict[str, float] = {}
-        for line in Path(rest[0]).read_text().splitlines()[: int(rest[1]) if len(rest) > 1 else None]:
+            ranges = split_ranges(audio, W.config)
+            publisher_chunks = publisher.processor.feature_extractor._split_audio_chunks_energy(torch.from_numpy(audio))
+            if [b - a for a, b in ranges] != [len(c) for c in publisher_chunks]:
+                raise ValueError("window boundaries differ from publisher")
+            for window, (start, end) in enumerate(ranges):
+                ours = transcribe_ids(W, audio[start:end], args.mode, language=args.language)
+                theirs = publisher.ids(audio[start:end], W.config, args.mode, args.language)
+                result = {"wav": str(path), "window": window, "start": start, "end": end,
+                          "match": ours == theirs, "export_ids": ours, "publisher_ids": theirs}
+                results.append(result)
+                print(json.dumps(result), flush=True)
+        if args.json:
+            args.json.write_text(json.dumps({"model": W.config["model"], "revision": W.config["revision"],
+                                            "mode": args.mode, "dither": 0, "windows": results}, indent=2))
+        return 0 if all(r["match"] for r in results) else 1
+    if args.command == "dump":
+        audio = read_wav(args.wav)
+        arrays = {}
+        ranges = split_ranges(audio, W.config)
+        for window, (start, end) in enumerate(ranges):
             rec = {}
-            transcribe_ids(W, read_wav(json.loads(line)["wav"]), "clean", rec)
-            for k, v in rec.items():
-                peaks[k] = max(peaks.get(k, 0.0), float(v.abs().max()))
-        print(json.dumps(peaks, indent=0))
+            ids = transcribe_ids(W, audio[start:end], args.mode, rec, args.language)
+            prefix = "" if len(ranges) == 1 else f"window{window}."
+            arrays[prefix + "range"] = np.array([start, end])
+            arrays[prefix + "ids"] = np.array(ids)
+            arrays.update({prefix + k: v.numpy() for k, v in rec.items()})
+        np.savez(args.out, **arrays)
+        print(f"dumped {len(arrays)} named arrays to {args.out}")
+    else:
+        peaks: dict[str, float] = {}
+        for line in args.manifest.read_text().splitlines()[:args.limit]:
+            audio = read_wav(json.loads(line)["wav"])
+            for start, end in split_ranges(audio, W.config):
+                rec = {}
+                transcribe_ids(W, audio[start:end], args.mode, rec, args.language)
+                for k, v in rec.items():
+                    peaks[k] = max(peaks.get(k, 0.0), float(v.abs().max()))
+        print(json.dumps(peaks, indent=2))
     return 0
 
 

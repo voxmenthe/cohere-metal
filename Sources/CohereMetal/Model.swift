@@ -62,6 +62,7 @@ public final class Model {
     public let config: Config
     let buffer: MTLBuffer
     let entries: [String: Entry]
+    public var mappedWeightBytes: Int { buffer.length }
     public let folder: URL
 
     public static var defaultFolder: URL {
@@ -85,7 +86,10 @@ public final class Model {
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0 else { throw EngineError.badModel("cannot stat weights.bin") }
-        let length = Int(info.st_size)
+        guard let length = Int(exactly: info.st_size), length > 0,
+              length <= device.maxBufferLength else {
+            throw EngineError.badModel("weights.bin length \(info.st_size) cannot fit one Metal buffer (limit \(device.maxBufferLength))")
+        }
         guard length % Int(getpagesize()) == 0 else { throw EngineError.badModel("weights.bin is not page-aligned in size") }
         try Model.check(config: config, entries: entries, fileLength: length)
         guard let pointer = mmap(nil, length, PROT_READ, MAP_PRIVATE, fd, 0), pointer != MAP_FAILED else {
