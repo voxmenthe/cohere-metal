@@ -8,8 +8,9 @@ public final class Engine {
     /// Where the encoder runs. The decoder always runs on the GPU.
     public enum EncoderBackend: String { case gpu, neuralEngine = "ane" }
 
-    /// Tokens count every emitted token, including rejected retries. Steps count submitted decoder steps
-    /// (already-queued steps after EOS become no-ops); neither count is an accepted-text length.
+    /// Tokens count every emitted token, including rejected retries. Steps count submitted decoder steps,
+    /// including work queued before EOS was observed; neither count is an accepted-text length. A retired
+    /// lane emits no more tokens, but already-queued paired projections can still read the weights.
     /// Work accounting, not isolated window latency: paired windows share decoder wall time and CPU encoding time equally.
     /// Summing window timings counts shared work once; encoder work remains measured per window.
     public struct Timing {
