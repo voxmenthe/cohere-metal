@@ -26,6 +26,8 @@ final class PairDecodeTests: XCTestCase {
             let pair = try engine.transcribePair(order.map { cases[$0] }, mode: .verbatim, language: "en")
             for lane in 0..<2 {
                 let reference = serial[order[lane]]
+                let timing = pair[lane].timing
+                XCTAssertEqual(timing.encoderWork, timing.encoder + timing.mel, accuracy: 1e-12)
                 XCTAssertEqual(pair[lane].tokenIDs, reference.windows[0].tokenIDs, "order \(order), lane \(lane)")
                 XCTAssertEqual(pair[lane].stopReason, reference.windows[0].stopReason)
                 XCTAssertEqual(pair[lane].sampleRange, cases[order[lane]].startIndex..<cases[order[lane]].endIndex)

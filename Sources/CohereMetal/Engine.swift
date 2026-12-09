@@ -833,7 +833,7 @@ public final class Engine {
             cb.waitUntilCompleted()
             if let error = cb.error { throw error }
             timings[lane].encoder = cb.gpuEndTime - cb.gpuStartTime
-            timings[lane].encoderWork = timings[lane].encoder
+            timings[lane].encoderWork = timings[lane].mel + timings[lane].encoder
             let prefillStarted = Date()
             let prefill = gpu.queue.makeCommandBuffer()!, prefillPass = Pass(prefill, profiler: profiler)
             encodeSteps(prefillPass, count: 1, S: f.T3, firstRows: prompt.count)
