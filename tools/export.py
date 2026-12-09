@@ -1,10 +1,11 @@
 """Exports pinned Cohere Transcribe 2.0 Nano or full checkpoints for the Metal engine.
 
-    export.py [--out DIR]        (default ~/.cache/cohere-metal/nano)
+    export.py [--out DIR]        (default ~/.cache/cohere-metal/{nano,full})
     export.py --model-dir CohereLabs/cohere-transcribe-2.0 --out /new/full-bundle
 
 Downloads the pinned snapshot on first use (about 0.9 GB Nano / 4.3 GB full, cached by Hugging Face).
-The destination must not exist; existing exports are never overwritten. Writes:
+Local snapshot directories are verified offline against the pinned loader-asset hashes.
+The destination must not exist; files are staged and the loadable index is published last. Writes:
   weights.bin   every tensor the engine reads, fp16 (norm weights and the mel tables fp32), each at a 16 KiB boundary
                 so the engine can map the file straight into GPU buffers
   index.json    name -> {offset, shape, dtype}, plus the config values the engine needs
@@ -18,8 +19,8 @@ What changes on the way (all exact up to rounding, checked by reference.py):
   - the decoder's cross-attention K and V absorb the encoder->decoder projection (no bias, so the product is exact);
   - the timestamp heads' convolutions are laid out as [out, tap * in], so each runs as one matrix multiply.
 
-The timestamp heads' tensors come after every other tensor, so the offsets of the others don't move: a bundle made by
-an older export.py has the same weights.bin up to them, and an older engine reads a new bundle unchanged.
+Folded cross-attention K/V tensors are contiguous in layer order so Metal can bind one span of the mapped file.
+Their individual index entries remain available to older readers. Timestamp heads are appended last.
 
 Needs the packages in tools/requirements.txt.
 """
@@ -27,9 +28,12 @@ Needs the packages in tools/requirements.txt.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from collections.abc import Iterator
 import hashlib
 import json
 from pathlib import Path
+import tempfile
 
 import numpy as np
 import torch
@@ -41,6 +45,28 @@ REVISIONS = {
 }
 ALIGN = 16384
 
+# Loader asset hashes verified against the two immutable Hub revisions.
+SHARED_SOURCE_SHA256 = {
+    "alignment_tokenizer/tokenizer.json": "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587",
+    "alignment_tokenizer/tokenizer_config.json": "0c661b8af99274bf302673793b8e85ae90050d330a8be42cf121f61c64c75f68",
+    "chat_template.jinja": "54a355aeca36937a3152140f93316847497717c68bdcbd534ec0db154812746c",
+    "generation_config.json": "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4",
+    "processor_config.json": "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773",
+    "special_tokens_map.json": "d385b32b139031cd70ae6d5010b6ad47803e4e5e672418a8e2a10353eddb09bf",
+    "tokenizer.json": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+    "tokenizer_config.json": "9acb489676f6933e83f121cb0974d1f055b283dca5b7bf7c99cc647c7942abc3"
+}
+MODEL_SOURCE_SHA256 = {
+    "CohereLabs/cohere-transcribe-2.0-nano": {
+        "config.json": "257e3681520efc671c34dc065cb04efdb93cb0688ace7654ea2662e5ee506d95",
+        "model.safetensors": "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14"
+    },
+    "CohereLabs/cohere-transcribe-2.0": {
+        "config.json": "ef82fbeab78cb16d616784ca68a0b718c1fefde75bb22de1703fb7a9fa006a68",
+        "model.safetensors": "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30"
+    }
+}
+
 
 def resolve_snapshot(model_dir: str, revision: str | None, cache_dir: str | None) -> tuple[Path, str, str]:
     """Resolve every asset to one supported immutable Hub snapshot, never a moving branch."""
@@ -49,22 +75,54 @@ def resolve_snapshot(model_dir: str, revision: str | None, cache_dir: str | None
     local = Path(model_dir).expanduser()
     if local.is_dir():
         snapshot = local.resolve()
-        model_id = snapshot.parent.parent.name.removeprefix("models--").replace("--", "/")
-        if snapshot.parent.name != "snapshots" or model_id not in REVISIONS:
-            raise ValueError("--model-dir must be a supported repo ID or its Hub cache snapshot directory")
-        if revision is not None and revision != snapshot.name:
-            raise ValueError("--revision does not match the local snapshot")
-        revision = snapshot.name
+        config_hash = sha256(snapshot / "config.json")
+        matches = [name for name, hashes in MODEL_SOURCE_SHA256.items() if hashes["config.json"] == config_hash]
+        if not matches:
+            raise ValueError("local config.json does not match either supported pinned snapshot")
+        model_id = matches[0]
     else:
         model_id = model_dir
         if model_id not in REVISIONS:
             raise ValueError(f"unsupported model: {model_id}")
-        revision = revision or REVISIONS[model_id]
+    revision = revision or REVISIONS[model_id]
     if revision != REVISIONS[model_id]:
         raise ValueError(f"unsupported revision for {model_id}: expected {REVISIONS[model_id]}")
     if not local.is_dir():
         snapshot = Path(snapshot_download(model_id, revision=revision, cache_dir=cache_dir))
+    expected_assets = SHARED_SOURCE_SHA256 | MODEL_SOURCE_SHA256[model_id]
+    for path in (*snapshot.iterdir(), *(snapshot / "alignment_tokenizer").iterdir()):
+        name = str(path.relative_to(snapshot))
+        if (path.suffix in (".json", ".safetensors", ".bin", ".jinja")
+                and name not in expected_assets and name != "fp8_scales.safetensors") or name == "chat_templates":
+            raise ValueError(f"unexpected loader asset in pinned snapshot: {name}")
+    for name, expected in expected_assets.items():
+        if sha256(snapshot / name) != expected:
+            raise ValueError(f"{name} does not match {model_id}@{revision}")
     return snapshot, model_id, revision
+
+
+@contextmanager
+def staged_output(destination: Path) -> Iterator[Path]:
+    """Publish only complete files, with the loadable index last; never replace an existing output."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{destination.name}-", dir=destination.parent) as temp:
+        staging = Path(temp)
+        yield staging
+        # Reserve the destination exclusively, including against concurrent publishers.
+        destination.mkdir(exist_ok=False)
+        published = False
+        moved: list[Path] = []
+        try:
+            for source in sorted(staging.iterdir(), key=lambda path: path.name == "index.json"):
+                target = destination / source.name
+                source.rename(target)
+                moved.append(target)
+            published = True
+        finally:
+            if not published:
+                for path in moved:
+                    path.unlink()
+                destination.rmdir()
 
 
 def permute_subsampler_projection(weight: torch.Tensor) -> torch.Tensor:
@@ -85,11 +143,15 @@ def main() -> None:
     parser.add_argument("--model-dir", default=MODEL_ID, help="HF repo id or local snapshot directory")
     parser.add_argument("--revision", help="immutable supported revision (defaults to the pinned revision for the model)")
     parser.add_argument("--cache-dir", help="Hugging Face cache directory for a repo ID")
-    parser.add_argument("--out", type=Path, default=Path.home() / ".cache/cohere-metal/nano")
+    parser.add_argument("--out", type=Path, help="new bundle directory (default: ~/.cache/cohere-metal/{nano,full})")
     args = parser.parse_args()
-    if args.out.exists():
+    if args.out is not None and args.out.exists():
         parser.error(f"output already exists; choose a new directory: {args.out}")
     snapshot, model_id, revision = resolve_snapshot(args.model_dir, args.revision, args.cache_dir)
+    if args.out is None:
+        args.out = Path.home() / ".cache/cohere-metal" / ("nano" if model_id == MODEL_ID else "full")
+    if args.out.exists():
+        parser.error(f"output already exists; choose a new directory: {args.out}")
 
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
@@ -189,7 +251,12 @@ def main() -> None:
             put(o + n, sd[p + n + ".weight"], "f32")
     put("dec.norm", sd["model.decoder.norm.weight"], "f32")
 
-    # --- word timestamp heads (README, Word timestamps): appended last, so every tensor above keeps its offset
+    # One contiguous matrix for all decoder layers; the individual tensors remain addressable by name.
+    for layer in range(dec_cfg.num_hidden_layers):
+        name = f"dec.{layer}.cross.kv.w"
+        tensors[name] = tensors.pop(name)
+
+    # --- word timestamp heads (README, Word timestamps): appended last
     head_cfg = model.config.alignment_head_config
     a = "alignment_head."
     ctc = sd[a + f"word_timestamp_head.{head_cfg.word_timestamp_layer}.weight"]  # [classes, 768, 1]
@@ -223,74 +290,73 @@ def main() -> None:
     put("align.cls.w", sd[a + "word_boundary_head.classifier.weight"][:, :, 0], "f32")  # [2, 256]
     put("align.cls.b", sd[a + "word_boundary_head.classifier.bias"], "f32")
 
-    # --- write
-    args.out.mkdir(parents=True, exist_ok=False)
-    index: dict[str, dict] = {}
-    offset = 0
-    with (args.out / "weights.bin").open("wb") as fh:
-        for name, (arr, dtype) in tensors.items():
-            pad = (-offset) % ALIGN
-            fh.write(b"\0" * pad)
-            offset += pad
-            index[name] = {"offset": offset, "shape": list(arr.shape), "dtype": dtype}
-            fh.write(arr.tobytes())
-            offset += arr.nbytes
-        fh.write(b"\0" * ((-offset) % ALIGN))
+    with staged_output(args.out) as output:
+        index: dict[str, dict] = {}
+        offset = 0
+        with (output / "weights.bin").open("wb") as fh:
+            for name, (arr, dtype) in tensors.items():
+                pad = (-offset) % ALIGN
+                fh.write(b"\0" * pad)
+                offset += pad
+                index[name] = {"offset": offset, "shape": list(arr.shape), "dtype": dtype}
+                fh.write(arr.tobytes())
+                offset += arr.nbytes
+            fh.write(b"\0" * ((-offset) % ALIGN))
 
-    tok = processor.tokenizer
-    languages = ("ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh")
-    prompts: dict[str, dict[str, list[int]]] = {}
-    for lang in (*languages, "auto"):
-        req_lang = None if lang == "auto" else lang
-        prompts[lang] = {}
-        for mode in ("verbatim", "clean"):
-            ids = processor.apply_transcription_request(
-                np.zeros(16000, np.float32), language=req_lang, transcript_mode=mode
-            )
-            prompts[lang][mode] = ids["decoder_input_ids"][0].tolist()
-    config = {
-        "model": model_id,
-        "revision": revision,
-        "mel": {"n_fft": fe.n_fft, "hop": fe.hop_length, "win": fe.win_length, "bins": fe.feature_size,
-                "preemphasis": fe.preemphasis, "log_guard": 2.0**-24, "norm_eps": 1e-5,
-                "max_clip_s": fe.max_audio_clip_s, "overlap_s": fe.overlap_chunk_second,
-                "min_energy_window": fe.min_energy_window_samples},
-        "encoder": {"layers": enc_cfg.num_hidden_layers, "dim": enc_cfg.hidden_size, "heads": enc_cfg.num_attention_heads,
-                    "ffn": enc_cfg.intermediate_size, "conv_kernel": enc_cfg.conv_kernel_size,
-                    "eps": enc_cfg.rms_norm_eps, "rope_theta": enc_cfg.rope_parameters["rope_theta"]},
-        "decoder": {"layers": dec_cfg.num_hidden_layers, "dim": dec_cfg.hidden_size, "heads": dec_cfg.num_attention_heads,
-                    "kv_heads": dec_cfg.num_key_value_heads, "head_dim": dec_cfg.head_dim, "ffn": dec_cfg.intermediate_size,
-                    "vocab": dec_cfg.vocab_size, "eps": dec_cfg.rms_norm_eps,
-                    "rope_theta": dec_cfg.rope_parameters["rope_theta"], "max_positions": dec_cfg.max_position_embeddings},
-        "eos": model.config.eos_token_id,
-        "max_length": model.generation_config.max_length,
-        "prompts": prompts,
-        "align": {"ctc_layer": head_cfg.word_timestamp_layer, "boundary_layer": head_cfg.word_boundary_layer,
-                  "classes": head_cfg.vocab_size, "blank": blank_id, "hidden": head_cfg.hidden_size,
-                  "kernel": head_cfg.kernel_size, "dilations": list(head_cfg.word_boundary_dilations),
-                  "act": head_cfg.hidden_act, "norm_eps": model.alignment_head.word_boundary_head.blocks[0].norm.eps,
-                  "subsampling": processor.subsampling_factor, "window": processor.word_boundary_window_frames,
-                  "penalty": processor.word_boundary_penalty, "min_duration": processor.word_boundary_min_duration_frames},
-    }
-    (args.out / "index.json").write_text(json.dumps({"config": config, "tensors": index}, indent=1))
+        tok = processor.tokenizer
+        languages = ("ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh")
+        prompts: dict[str, dict[str, list[int]]] = {}
+        for lang in (*languages, "auto"):
+            req_lang = None if lang == "auto" else lang
+            prompts[lang] = {}
+            for mode in ("verbatim", "clean"):
+                ids = processor.apply_transcription_request(
+                    np.zeros(16000, np.float32), language=req_lang, transcript_mode=mode
+                )
+                prompts[lang][mode] = ids["decoder_input_ids"][0].tolist()
+        config = {
+            "model": model_id,
+            "revision": revision,
+            "mel": {"n_fft": fe.n_fft, "hop": fe.hop_length, "win": fe.win_length, "bins": fe.feature_size,
+                    "preemphasis": fe.preemphasis, "log_guard": 2.0**-24, "norm_eps": 1e-5,
+                    "max_clip_s": fe.max_audio_clip_s, "overlap_s": fe.overlap_chunk_second,
+                    "min_energy_window": fe.min_energy_window_samples},
+            "encoder": {"layers": enc_cfg.num_hidden_layers, "dim": enc_cfg.hidden_size, "heads": enc_cfg.num_attention_heads,
+                        "ffn": enc_cfg.intermediate_size, "conv_kernel": enc_cfg.conv_kernel_size,
+                        "eps": enc_cfg.rms_norm_eps, "rope_theta": enc_cfg.rope_parameters["rope_theta"]},
+            "decoder": {"layers": dec_cfg.num_hidden_layers, "dim": dec_cfg.hidden_size, "heads": dec_cfg.num_attention_heads,
+                        "kv_heads": dec_cfg.num_key_value_heads, "head_dim": dec_cfg.head_dim, "ffn": dec_cfg.intermediate_size,
+                        "vocab": dec_cfg.vocab_size, "eps": dec_cfg.rms_norm_eps,
+                        "rope_theta": dec_cfg.rope_parameters["rope_theta"], "max_positions": dec_cfg.max_position_embeddings},
+            "eos": model.config.eos_token_id,
+            "max_length": model.generation_config.max_length,
+            "prompts": prompts,
+            "align": {"ctc_layer": head_cfg.word_timestamp_layer, "boundary_layer": head_cfg.word_boundary_layer,
+                      "classes": head_cfg.vocab_size, "blank": blank_id, "hidden": head_cfg.hidden_size,
+                      "kernel": head_cfg.kernel_size, "dilations": list(head_cfg.word_boundary_dilations),
+                      "act": head_cfg.hidden_act, "norm_eps": model.alignment_head.word_boundary_head.blocks[0].norm.eps,
+                      "subsampling": processor.subsampling_factor, "window": processor.word_boundary_window_frames,
+                      "penalty": processor.word_boundary_penalty, "min_duration": processor.word_boundary_min_duration_frames},
+        }
+        (output / "index.json").write_text(json.dumps({"config": config, "tensors": index}, indent=1))
 
-    vocab = tok.convert_ids_to_tokens(list(range(dec_cfg.vocab_size)))
-    special = sorted(set(tok.all_special_ids) | {t.id for t in []} | set(tok.added_tokens_decoder.keys()))
-    (args.out / "vocab.json").write_text(json.dumps({"pieces": vocab, "special": special}, ensure_ascii=False))
-    merges = [m if isinstance(m, list) else m.split(" ") for m in bpe["merges"]]
-    (args.out / "alignment.json").write_text(json.dumps({"vocab": bpe["vocab"], "merges": merges, "unk": bpe["unk_token"],
-                                                         "blank": blank_id}, ensure_ascii=False))
-    source_files = sorted(
-        path for path in snapshot.rglob("*")
-        if path.is_file() and path.suffix in (".json", ".safetensors", ".jinja")
-    )
-    manifest = {
-        "model": model_id, "revision": revision,
-        "source_sha256": {str(path.relative_to(snapshot)): sha256(path) for path in source_files},
-        "bundle_sha256": {name: sha256(args.out / name) for name in
-                          ("weights.bin", "index.json", "vocab.json", "alignment.json")},
-    }
-    (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        vocab = tok.convert_ids_to_tokens(list(range(dec_cfg.vocab_size)))
+        special = sorted(set(tok.all_special_ids) | {t.id for t in []} | set(tok.added_tokens_decoder.keys()))
+        (output / "vocab.json").write_text(json.dumps({"pieces": vocab, "special": special}, ensure_ascii=False))
+        merges = [m if isinstance(m, list) else m.split(" ") for m in bpe["merges"]]
+        (output / "alignment.json").write_text(json.dumps({"vocab": bpe["vocab"], "merges": merges, "unk": bpe["unk_token"],
+                                                             "blank": blank_id}, ensure_ascii=False))
+        source_files = sorted(
+            path for path in snapshot.rglob("*")
+            if path.is_file() and path.suffix in (".json", ".safetensors", ".jinja")
+        )
+        manifest = {
+            "model": model_id, "revision": revision,
+            "source_sha256": {str(path.relative_to(snapshot)): sha256(path) for path in source_files},
+            "bundle_sha256": {name: sha256(output / name) for name in
+                              ("weights.bin", "index.json", "vocab.json", "alignment.json")},
+        }
+        (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"wrote {len(tensors)} tensors, {offset / 2**20:.1f} MiB, to {args.out}")
 
 

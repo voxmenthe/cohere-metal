@@ -6,6 +6,8 @@ real full/nano exports against their pinned publisher snapshots (CPU only).
 from __future__ import annotations
 
 import importlib.util
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -44,15 +47,61 @@ class ExportContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             export.resolve_snapshot(export.MODEL_ID, "main", None)
 
-    def test_local_snapshot_identity_is_not_hardcoded_nano(self) -> None:
+    def test_directory_name_alone_does_not_prove_snapshot_identity(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             for model_id, revision in export.REVISIONS.items():
                 snapshot = Path(temp) / ("models--" + model_id.replace("/", "--")) / "snapshots" / revision
                 snapshot.mkdir(parents=True)
-                self.assertEqual(export.resolve_snapshot(str(snapshot), None, None),
-                                 (snapshot.resolve(), model_id, revision))
+                (snapshot / "config.json").write_text('{}')
                 with self.assertRaises(ValueError):
-                    export.resolve_snapshot(str(snapshot), "main", None)
+                    export.resolve_snapshot(str(snapshot), revision, None)
+
+    def test_staging_write_failure_leaves_no_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp) / "bundle"
+            with self.assertRaises(OSError):
+                with export.staged_output(destination) as staging:
+                    (staging / "weights.bin").write_bytes(b"partial")
+                    raise OSError("disk write failed")
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_publish_failure_removes_owned_files_and_publishes_index_last(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp) / "bundle"
+            rename = Path.rename
+
+            def fail_index(path: Path, target: Path) -> Path:
+                if path.name == "index.json":
+                    self.assertTrue((destination / "weights.bin").exists())
+                    self.assertTrue((destination / "manifest.json").exists())
+                    raise OSError("index publish failed")
+                return rename(path, target)
+
+            with self.assertRaises(OSError), patch.object(Path, "rename", fail_index):
+                with export.staged_output(destination) as staging:
+                    for name in ("index.json", "weights.bin", "manifest.json"):
+                        (staging / name).write_bytes(b"complete")
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_publication_preserves_concurrently_created_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp) / "bundle"
+            with self.assertRaises(FileExistsError):
+                with export.staged_output(destination) as staging:
+                    (staging / "index.json").write_text("new")
+                    destination.mkdir()
+                    (destination / "index.json").write_text("unowned")
+            self.assertEqual((destination / "index.json").read_text(), "unowned")
+            self.assertEqual(list(Path(temp).iterdir()), [destination])
+
+    def test_staging_success_preserves_file_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp) / "bundle"
+            with export.staged_output(destination) as staging:
+                (staging / "weights.bin").write_bytes(b"weights")
+                (staging / "index.json").write_bytes(b"index")
+            self.assertEqual((destination / "weights.bin").read_bytes(), b"weights")
+            self.assertEqual((destination / "index.json").read_bytes(), b"index")
 
     def test_cli_does_not_overwrite_existing_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -78,6 +127,33 @@ class ExportContracts(unittest.TestCase):
             with self.subTest(model=name):
                 folder = root / name
                 snapshot = cache / ("models--" + model_id.replace("/", "--")) / "snapshots" / revision
+                self.assertEqual(export.resolve_snapshot(str(snapshot), None, None),
+                                 (snapshot.resolve(), model_id, revision))
+                with tempfile.TemporaryDirectory() as temp:
+                    copied = Path(temp) / "copied-checkpoint"
+                    copied.mkdir()
+                    for filename in export.SHARED_SOURCE_SHA256 | export.MODEL_SOURCE_SHA256[model_id]:
+                        target = copied / filename
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.symlink_to(snapshot / filename)
+                    self.assertEqual(export.resolve_snapshot(str(copied), None, None),
+                                     (copied.resolve(), model_id, revision))
+                    # Genuine config/revision with altered weights must still be rejected.
+                    (copied / "model.safetensors").unlink()
+                    (copied / "model.safetensors").write_bytes(b"not the pinned weights")
+                    with self.assertRaisesRegex(ValueError, "model.safetensors does not match"):
+                        export.resolve_snapshot(str(copied), revision, None)
+                    with self.assertRaises(ValueError):
+                        export.resolve_snapshot(str(copied), "main", None)
+                with tempfile.TemporaryDirectory() as temp:
+                    default = Path(temp) / ".cache/cohere-metal" / name
+                    default.mkdir(parents=True)
+                    stderr = io.StringIO()
+                    with patch.object(Path, "home", return_value=Path(temp)), \
+                         patch.object(sys, "argv", [str(EXPORT), "--model-dir", str(snapshot)]), \
+                         redirect_stderr(stderr), self.assertRaises(SystemExit):
+                        export.main()
+                    self.assertIn(f"output already exists; choose a new directory: {default}", stderr.getvalue())
                 meta = json.loads((folder / "index.json").read_text())
                 manifest = json.loads((folder / "manifest.json").read_text())
                 self.assertEqual((meta["config"]["model"], meta["config"]["revision"]), (model_id, revision))
@@ -103,6 +179,11 @@ class ExportContracts(unittest.TestCase):
                     last_end = offset + int(np.prod(entry["shape"])) * (2 if entry["dtype"] == "f16" else 4)
                     self.assertLessEqual(last_end, len(raw))
                 self.assertEqual(len(raw) % export.ALIGN, 0)
+                cross_entries = [meta["tensors"][f"dec.{i}.cross.kv.w"]
+                                 for i in range(meta["config"]["decoder"]["layers"])]
+                for current, following in zip(cross_entries, cross_entries[1:]):
+                    self.assertEqual(current["dtype"], "f16")
+                    self.assertEqual(following["offset"], current["offset"] + int(np.prod(current["shape"])) * 2)
                 model, info = AutoModelForSpeechSeq2Seq.from_pretrained(
                     snapshot, dtype=torch.float32, local_files_only=True, output_loading_info=True)
                 model.eval()
