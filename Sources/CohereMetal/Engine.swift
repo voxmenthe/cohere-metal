@@ -10,6 +10,8 @@ public final class Engine {
 
     /// Tokens count every emitted token, including rejected retries. Steps count submitted decoder steps
     /// (already-queued steps after EOS become no-ops); neither count is an accepted-text length.
+    /// Work accounting, not isolated window latency: paired windows share decoder wall time and CPU encoding time equally.
+    /// Summing window timings counts shared work once; encoder work remains measured per window.
     public struct Timing {
         public var mel: Double = 0, encoder: Double = 0, decoder: Double = 0, cpuEncode: Double = 0, tokens = 0, steps = 0
         /// Encoder/front-end work duration including audio copy, before overlap and including rejected retries.
@@ -51,14 +53,15 @@ public final class Engine {
     /// Decoder rows fed per step at most (Kernels.metal MAX_ROWS): the first step feeds the whole prompt.
     static let maxRows = 8
     // The decoder's matrices re-packed at load (see quantizeDecoder), and what each step needs, resolved once.
+    private let pairedDecode: Bool
+    private var pairBuffers: PairBuffers?
     private var packed: MTLBuffer!
     private var dec: DecoderRefs!
     private var encRefs: EncoderRefs!
     /// The word timestamp heads and their tokenizer, made the first time timestamps are asked for (Engine+Timestamps.swift).
     var alignment: (heads: AlignmentHeads, tokenizer: AlignmentTokenizer)?
 
-    /// `int4`: decoder roles stored at 4 bits; the rest are int8. All 4-bit scores the same as fp16 (see README, Accuracy)
-    /// and reads 37% fewer bytes per token than int8.
+    /// `int4`: decoder roles stored at 4 bits; the rest are int8. Use an empty set for all-int8.
     /// `rows`: rows per simdgroup in a role's matrix-vector product (tuning).
     /// `encoder`: `.neuralEngine` runs the encoder through Core ML (encoder.mlmodelc, from tools/export_coreml.py). It
     /// loads in the background, and clips run on the GPU encoder until it is ready (see waitForNeuralEngine).
@@ -189,6 +192,7 @@ public final class Engine {
         }
         encCosSin = ropeTablePacked(maxT3 + 8, D / cfg.encoder.heads, cfg.encoder.rope_theta)
         decCosSin = ropeTablePacked(maxLen + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
+        pairedDecode = isM2Ultra && int4.isEmpty && rows.isEmpty && neural == nil
         try warmPipelines()
         guard cfg.decoder.dim == 1024 else { throw EngineError.badModel("dec_next expects a decoder width of 1024") }
         guard cfg.prompts.values.allSatisfy({ $0.values.allSatisfy { $0.count <= Engine.maxRows } }) else { throw EngineError.badModel("prompt longer than \(Engine.maxRows)") }
@@ -207,6 +211,7 @@ public final class Engine {
         let perGroup: Int
         let threads: Int
         let tgBytes: Int
+        let pairRow: MTLComputePipelineState?
         let multiRow: MTLComputePipelineState  // one row per simdgroup, up to maxRows tokens
         let multiPerGroup: Int
         let multiThreads: Int
@@ -302,12 +307,13 @@ public final class Engine {
                 let tgBytes = choice.tgCache ? (16 * (K / 32 + 1) + K / 32 + 8) * 4 : 16
                 let perGroup = (threads / 32) * (32 / lanes) * r
                 return Mat(q: q, s: sc, pipeline: pipeline, perGroup: perGroup, threads: threads, tgBytes: tgBytes,
-                           multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
+                           pairRow: nil, multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
             } else {
                 let r = rowChoice[role] ?? (role == .gateUp ? 2 : 4)
                 let pipeline = try gpu.pipeline("gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: role == .head])
                 let multiRow = try gpu.pipeline("gemv_q8_r1_rows", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: false])
                 return Mat(q: q, s: sc, pipeline: pipeline, perGroup: 8 * r, threads: 256, tgBytes: 16,
+                           pairRow: pairedDecode && role != .head ? try gpu.pipeline("gemv_q8_r\(r)_pair", ints: [0: epi.rawValue], bools: [2: false, 4: norm, 6: role == .head]) : nil,
                            multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
             }
         }
@@ -468,6 +474,8 @@ public final class Engine {
         let windows: [WindowResult]
         if let neural, neural.ready, chunks.count > 1 {
             windows = try transcribePipelined(chunks, mode: mode, language: language, policy: policy)
+        } else if pairedDecode && chunks.count > 1 {
+            windows = try transcribePairs(chunks, mode: mode, language: language, policy: policy)
         } else {
             windows = try chunks.map { chunk in
                 let attempts = try transcribeAttempts(chunk, mode: mode, language: language, policy: policy, depth: 0)
@@ -750,6 +758,208 @@ public final class Engine {
         return (ids, cb, encodedSteps, cpuEncode, reason)
     }
 
+    private final class PairBuffers {
+        let cross, key, value, state, tokens, x: MTLBuffer
+        init(_ engine: Engine) throws {
+            func b(_ n: Int, _ shared: Bool = false) throws -> MTLBuffer {
+                guard let buffer = engine.device.makeBuffer(length: n, options: shared ? .storageModeShared : .storageModePrivate) else {
+                    throw NSError(domain: MTLCommandBufferErrorDomain, code: Int(MTLCommandBufferError.Code.outOfMemory.rawValue),
+                                  userInfo: [NSLocalizedDescriptionKey: "Cannot allocate \(n) bytes for paired decoding"])
+                }
+                return buffer
+            }
+            cross = try b(engine.crossKV.length * 2)
+            key = try b(engine.cacheK.length * 2); value = try b(engine.cacheV.length * 2)
+            state = try b(engine.state.length * 2, true); tokens = try b(engine.tokens.length * 2, true)
+            x = try b(engine.cfg.decoder.dim * 4 * 2)
+        }
+    }
+
+    private func transcribePairs(_ chunks: [ArraySlice<Float>], mode: Mode, language: String,
+                                 policy: TranscriptionPolicy) throws -> [WindowResult] {
+        var windows: [WindowResult] = []
+        var i = 0
+        func eligible(_ chunk: ArraySlice<Float>) -> Bool {
+            frames(chunk.count).T >= 2 && (policy == .rawSingleAttempt || Self.peakAmplitude(chunk) >= Self.silencePeakThreshold)
+        }
+        while i < chunks.count {
+            if i + 1 < chunks.count && eligible(chunks[i]) && eligible(chunks[i + 1]) {
+                let pair = try transcribePair([chunks[i], chunks[i + 1]], mode: mode, language: language)
+                for lane in 0..<2 {
+                    let chunk = chunks[i + lane]
+                    let attempts = try resolveAttempt(pair[lane], chunk: chunk, mode: mode, language: language, policy: policy, depth: 0)
+                    windows.append(WindowResult(sampleRange: chunk.startIndex..<chunk.endIndex, attempts: attempts, separator: Self.separator(language)))
+                }
+                i += 2
+            } else {
+                let chunk = chunks[i]
+                let attempts = try transcribeAttempts(chunk, mode: mode, language: language, policy: policy, depth: 0)
+                windows.append(WindowResult(sampleRange: chunk.startIndex..<chunk.endIndex, attempts: attempts, separator: Self.separator(language)))
+                i += 1
+            }
+        }
+        return windows
+    }
+
+    // Internal for serial-reference tests; production selects this only for validated device/precision combinations.
+    func transcribePair(_ chunks: [ArraySlice<Float>], mode: Mode, language: String) throws -> [TranscriptionAttempt] {
+        precondition(pairedDecode && chunks.count == 2 && chunks.allSatisfy { frames($0.count).T >= 2 && $0.count <= Int(Self.maxClipSeconds * 16000) })
+        guard let prompt = cfg.prompts[language]?[mode.rawValue] else { throw EngineError.badModel("unsupported language '\(language)'") }
+        let started = Date()
+        if pairBuffers == nil { pairBuffers = try PairBuffers(self) }
+        let buffers = pairBuffers!, DD = cfg.decoder.dim
+        var cpuEncode = 0.0
+        var timings = [Timing(), Timing()]
+        let lengths = chunks.map { frames($0.count).T3 }
+        // Prefill each prompt with exactly the serial kernels; preserve its private cache and next input embedding.
+        for lane in 0..<2 {
+            let chunk = chunks[lane], f = frames(chunk.count)
+            let t = Date()
+            chunk.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
+            timings[lane].mel = Date().timeIntervalSince(t)
+            let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
+            for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }
+            let st = state.contents().assumingMemoryBound(to: Int32.self)
+            st[0] = Int32(prompt.count - 1); st[1] = 0; st[2] = Int32(prompt.count); st[3] = Int32(maxLen); st[4] = Int32(cfg.eos)
+            initIndirectArgs(idle: false)
+            let encodingStarted = Date()
+            let cb = gpu.queue.makeCommandBuffer()!, pass = Pass(cb, profiler: profiler)
+            encodeMel(pass, samples: chunk.count, T: f.T, audio: audioBuf, mel: melBuf, stats: melStats)
+            encodeEncoder(pass, T: f.T, T1: f.T1, T2: f.T2, T3: f.T3)
+            encodeCrossKV(pass, from: enc, T3: f.T3)
+            encodeEmbedding(pass, rows: prompt.count)
+            pass.end(); cb.commit()
+            cpuEncode += Date().timeIntervalSince(encodingStarted)
+            cb.waitUntilCompleted()
+            if let error = cb.error { throw error }
+            timings[lane].encoder = cb.gpuEndTime - cb.gpuStartTime
+            timings[lane].encoderWork = timings[lane].encoder
+            let prefillStarted = Date()
+            let prefill = gpu.queue.makeCommandBuffer()!, prefillPass = Pass(prefill, profiler: profiler)
+            encodeSteps(prefillPass, count: 1, S: f.T3, firstRows: prompt.count)
+            prefillPass.end()
+            let copy = prefill.makeBlitCommandEncoder()!
+            for (source, destination) in [(crossKV, buffers.cross), (cacheK, buffers.key), (cacheV, buffers.value),
+                                           (state, buffers.state), (tokens, buffers.tokens)] {
+                copy.copy(from: source, sourceOffset: 0, to: destination, destinationOffset: lane * source.length, size: source.length)
+            }
+            copy.copy(from: xd, sourceOffset: 0, to: buffers.x, destinationOffset: lane * DD * 4, size: DD * 4)
+            copy.endEncoding(); prefill.commit()
+            cpuEncode += Date().timeIntervalSince(prefillStarted)
+            prefill.waitUntilCompleted()
+            if let error = prefill.error { throw error }
+            timings[lane].steps = 1
+        }
+        let st = buffers.state.contents().assumingMemoryBound(to: Int32.self)
+        let stateStride = state.length / 4
+        var encoded = 1
+        var inflight: [MTLCommandBuffer] = []
+        defer { for cb in inflight { cb.waitUntilCompleted() } }
+        while encoded < maxLen - prompt.count && (st[1] == 0 || st[stateStride + 1] == 0) {
+            while inflight.count >= 2 {
+                let cb = inflight.removeFirst(); cb.waitUntilCompleted()
+                if let error = cb.error { throw error }
+            }
+            if st[1] != 0 && st[stateStride + 1] != 0 { break }
+            let count = min(8, maxLen - prompt.count - encoded)
+            let encodingStarted = Date()
+            let cb = gpu.queue.makeCommandBuffer()!, pass = Pass(cb, profiler: profiler)
+            encodePairSteps(pass, buffers: buffers, lengths: lengths, count: count)
+            pass.end(); cb.commit(); inflight.append(cb)
+            cpuEncode += Date().timeIntervalSince(encodingStarted)
+            encoded += count
+        }
+        for cb in inflight { cb.waitUntilCompleted(); if let error = cb.error { throw error } }
+        // Shared decode wall time is apportioned, not counted twice or presented as independent lane latency.
+        let shared = Date().timeIntervalSince(started) - timings.reduce(0) { $0 + $1.mel + $1.encoder }
+        return try (0..<2).map { lane in
+            let position = Int(st[lane * stateStride]), end = position + 2
+            guard end > prompt.count && end <= maxLen else { throw EngineError.badModel("invalid paired decoder position") }
+            let tok = buffers.tokens.contents().advanced(by: lane * tokens.length).assumingMemoryBound(to: Int32.self)
+            let ids = (prompt.count..<end).map { Int(tok[$0]) }
+            guard ids.allSatisfy({ (0..<cfg.decoder.vocab).contains($0) }) else { throw EngineError.badModel("paired decoder emitted invalid token") }
+            let reason = try Self.decodeStopReason(position: position, done: Int(st[lane * stateStride + 1]), promptCount: prompt.count,
+                                                   maxLength: maxLen, tokenIDs: ids, eos: cfg.eos)
+            timings[lane].decoder = shared / 2
+            timings[lane].cpuEncode = cpuEncode / 2
+            timings[lane].tokens = ids.count
+            timings[lane].steps = encoded
+            return TranscriptionAttempt(sampleRange: chunks[lane].startIndex..<chunks[lane].endIndex, text: detok.decode(ids),
+                                        tokenIDs: ids, stopReason: reason, accepted: true, timing: timings[lane])
+        }
+    }
+
+    private func encodePairSteps(_ pass: Pass, buffers b: PairBuffers, lengths: [Int], count: Int) {
+        let dc = cfg.decoder, DD = dc.dim, qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
+        var eps = Float(dc.eps), maxT3Bytes = Int32(maxT3)
+        var bound = BoundState()
+        func paired(_ w: Mat, x: MTLBuffer, out: MTLBuffer, N: Int, K: Int, norm: Int = 0) {
+            let e = pass.begin("gemv pair")
+            bound.reset()
+            e.setComputePipelineState(w.pairRow!)
+            e.setBuffer(packed, offset: w.q, index: 0); e.setBuffer(x, offset: 0, index: 1)
+            e.setBuffer(packed, offset: w.s, index: 2); e.setBuffer(out, offset: 0, index: 3)
+            var params = (Int32(N), Int32(K), Int32(2), Float(1), eps)
+            e.setBytes(&params, length: 20, index: 4)
+            e.setBuffer(b.state, offset: 0, index: 5); e.setBuffer(model.buffer, offset: norm, index: 6)
+            e.setThreadgroupMemoryLength(16, index: 0)
+            e.dispatchThreadgroups(MTLSize(width: (N + w.perGroup - 1) / w.perGroup, height: 1, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+        for _ in 0..<count {
+            for l in dec.layers {
+                paired(l.qkv, x: b.x, out: dqkv, N: qkvN, K: DD, norm: l.inputNorm)
+                for lane in 0..<2 {
+                    let e = pass.begin("dec_self_attn pair")
+                    e.setComputePipelineState(dec.selfAttnOne)
+                    e.setBuffer(dqkv, offset: lane * qkvN * 2, index: 0)
+                    e.setBuffer(model.buffer, offset: l.qNorm, index: 1); e.setBuffer(model.buffer, offset: l.kNorm, index: 2)
+                    e.setBuffer(decCosSin, offset: 0, index: 3)
+                    e.setBuffer(b.key, offset: lane * cacheK.length + l.cache, index: 4)
+                    e.setBuffer(b.value, offset: lane * cacheV.length + l.cache, index: 5)
+                    e.setBuffer(b.state, offset: lane * state.length, index: 6)
+                    e.setBytes(&eps, length: 4, index: 7); e.setBuffer(dah, offset: lane * DD * 2, index: 8)
+                    e.dispatchThreadgroups(MTLSize(width: dec.selfAttnOneGroups, height: 1, depth: 1),
+                                           threadsPerThreadgroup: MTLSize(width: dec.selfAttnOneThreads, height: 1, depth: 1))
+                }
+                paired(l.selfO, x: dah, out: b.x, N: DD, K: DD)
+                paired(l.crossQ, x: b.x, out: dq, N: DD, K: DD, norm: l.crossNorm)
+                for lane in 0..<2 {
+                    let e = pass.begin("dec_cross_attn pair")
+                    e.setComputePipelineState(dec.crossAttn)
+                    e.setBuffer(dq, offset: lane * DD * 2, index: 0)
+                    e.setBuffer(model.buffer, offset: l.crossQNorm, index: 1)
+                    e.setBuffer(b.cross, offset: lane * crossKV.length + l.crossKV, index: 2)
+                    e.setBuffer(dah, offset: lane * DD * 2, index: 3)
+                    e.setBuffer(b.state, offset: lane * state.length, index: 4)
+                    var length = Int32(lengths[lane])
+                    e.setBytes(&length, length: 4, index: 5); e.setBytes(&eps, length: 4, index: 6)
+                    e.setBytes(&maxT3Bytes, length: 4, index: 7)
+                    e.dispatchThreadgroups(MTLSize(width: dc.heads, height: 1, depth: 1),
+                                           threadsPerThreadgroup: MTLSize(width: dec.crossAttnThreads, height: 1, depth: 1))
+                }
+                paired(l.crossO, x: dah, out: b.x, N: DD, K: DD)
+                paired(l.gateUp, x: b.x, out: dh, N: dc.ffn, K: DD, norm: l.mlpNorm)
+                paired(l.down, x: dh, out: b.x, N: DD, K: dc.ffn)
+            }
+            for lane in 0..<2 {
+                bound.reset()
+                gemv(pass, "gemv head pair", dec.head, x: b.x, xOffset: lane * DD * 4, out: logits, N: dc.vocab, K: DD,
+                     rows: 1, norm: dec.finalNorm, laneState: b.state, stateOffset: lane * state.length, bound: &bound)
+                let e = pass.begin("dec_next pair")
+                e.setComputePipelineState(dec.next)
+                e.setBuffer(logits, offset: 0, index: 0)
+                e.setBuffer(b.tokens, offset: lane * tokens.length, index: 1)
+                e.setBuffer(b.state, offset: lane * state.length, index: 2)
+                var pairs = Int32((dc.vocab + dec.head.perGroup - 1) / dec.head.perGroup), indirect = Int32(0)
+                e.setBytes(&pairs, length: 4, index: 3); e.setBuffer(model.buffer, offset: dec.embed, index: 4)
+                e.setBuffer(b.x, offset: lane * DD * 4, index: 5); e.setBuffer(indirectArgs, offset: 0, index: 6)
+                e.setBytes(&indirect, length: 4, index: 7)
+                e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+        }
+    }
+
     // MARK: - the Neural Engine path
 
     /// Buffers for one chunk in flight on the Neural Engine path, shared with the CPU so Core ML reads mel and writes
@@ -1011,7 +1221,8 @@ public final class Engine {
     /// y = W x for `rows` consecutive rows of x (row stride K) into rows of y (stride N). norm: offset of the RMSNorm
     /// weight in front of this matrix (for the pipelines built with NORM). xOffset: byte offset of the first row.
     private func gemv(_ pass: Pass, _ label: String, _ w: Mat, x: MTLBuffer, xOffset: Int = 0, out: MTLBuffer, N: Int, K: Int,
-                      rows: Int, norm: Int = 0, indirectSlot: Int = -1, bound: inout BoundState) {
+                      rows: Int, norm: Int = 0, indirectSlot: Int = -1,
+                      laneState: MTLBuffer? = nil, stateOffset: Int = 0, bound: inout BoundState) {
         let e = pass.begin(label)
         if profiler != nil { bound.reset() }
         let multi = rows > 1
@@ -1022,7 +1233,7 @@ public final class Engine {
         bound.bind(e, out, offset: 0, index: 3)
         var params = (Int32(N), Int32(K), Int32(rows), Float(1), Float(cfg.decoder.eps))
         bound.bytes(e, &params, length: 20, index: 4)
-        bound.bind(e, state, offset: 0, index: 5)
+        bound.bind(e, laneState ?? state, offset: stateOffset, index: 5)
         bound.bind(e, model.buffer, offset: norm, index: 6)
         e.setThreadgroupMemoryLength(multi ? 16 : w.tgBytes, index: 0)
         let th = multi ? w.multiThreads : w.threads

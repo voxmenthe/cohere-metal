@@ -806,6 +806,10 @@ template [[host_name("gemv_q8_r8")]] kernel void gemv_q8<8, 1>(device const char
     device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r1_rows")]] kernel void gemv_q8<1, 8>(device const char *, device const void *,
     device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+template [[host_name("gemv_q8_r2_pair")]] kernel void gemv_q8<2, 2>(device const char *, device const void *,
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+template [[host_name("gemv_q8_r4_pair")]] kernel void gemv_q8<4, 2>(device const char *, device const void *,
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r1")]] kernel void gemv_q4<1, 1, 32>(device const uint4 *, device const void *,
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r2")]] kernel void gemv_q4<2, 1, 32>(device const uint4 *, device const void *,
