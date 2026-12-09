@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 import wave
 from pathlib import Path
@@ -22,6 +21,11 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+REVISIONS = {
+    "CohereLabs/cohere-transcribe-2.0-nano": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
+    "CohereLabs/cohere-transcribe-2.0": "48365bd792a8542f8a833ee468c261106a9dc80d",
+}
 
 DIR = Path(os.environ.get("COHERE_METAL_DIR", Path.home() / ".cache/cohere-metal/nano"))
 
@@ -122,6 +126,7 @@ def encoder(W: Weights, feats: torch.Tensor, record: dict | None = None) -> torc
 
 
 def decode(W: Weights, enc: torch.Tensor, prompt: list[int], record: dict | None = None) -> list[int]:
+    validate_total_budget(W.config["max_length"], prompt)
     c = W.config["decoder"]
     D, H, KV, hd, eps = c["dim"], c["heads"], c["kv_heads"], c["head_dim"], c["eps"]
     L, S = c["layers"], enc.shape[0]
@@ -225,17 +230,38 @@ def split_ranges(audio: np.ndarray, config: dict) -> list[tuple[int, int]]:
     return ranges
 
 
+def validate_total_budget(max_length: int, prompt: list[int]) -> None:
+    if not prompt or len(prompt) >= max_length:
+        raise ValueError("total sequence budget must exceed the nonempty prompt length")
+
+
+def publisher_identity(config: dict, snapshot: Path | None) -> tuple[str, str]:
+    model = config["model"]
+    if model not in REVISIONS:
+        raise ValueError("unsupported publisher model")
+    expected = REVISIONS[model]
+    revision = config["revision"]
+    if snapshot is not None:
+        path = snapshot.expanduser().resolve()
+        repo = "models--" + model.replace("/", "--")
+        if path.parent.name != "snapshots" or path.parent.parent.name != repo or path.name != expected:
+            raise ValueError("snapshot must be the known model's pinned Hub cache snapshot")
+    if revision != expected:
+        legacy = (model == "CohereLabs/cohere-transcribe-2.0-nano"
+                  and revision == "cohere-transcribe-2.0-nano"
+                  and "clean" in config["prompts"] and "verbatim" in config["prompts"])
+        if snapshot is None or not legacy:
+            raise ValueError("bundle revision must be pinned; historical Nano requires an explicit pinned snapshot")
+    return model, expected
+
+
 class Publisher:
     def __init__(self, config: dict, snapshot: Path | None = None) -> None:
         from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
-        revision = config["revision"]
-        if not re.fullmatch(r"[0-9a-f]{40}", revision):
-            raise ValueError("bundle needs an immutable 40-character publisher revision")
-        if snapshot is not None and snapshot.resolve().name != revision:
-            raise ValueError("snapshot directory must match bundle revision")
-        source = str(snapshot) if snapshot else config["model"]
-        kwargs = {"local_files_only": True} if snapshot else {"revision": revision}
+        self.model_id, self.revision = publisher_identity(config, snapshot)
+        source = str(snapshot.expanduser()) if snapshot else self.model_id
+        kwargs = {"local_files_only": True} if snapshot else {"revision": self.revision}
         self.processor = AutoProcessor.from_pretrained(source, **kwargs)
         self.processor.feature_extractor.dither = 0.0
         self.model = AutoModelForSpeechSeq2Seq.from_pretrained(source, dtype=torch.float32, **kwargs).eval().cpu()
@@ -249,15 +275,16 @@ class Publisher:
             audio, language=None if language == "auto" else language, transcript_mode=mode)
         if inputs["decoder_input_ids"][0].tolist() != prompt_ids(config, mode, language):
             raise ValueError("publisher prompt differs from bundle")
+        validate_total_budget(config["max_length"], inputs["decoder_input_ids"][0].tolist())
         with torch.inference_mode():
-            out = self.model.generate(**inputs, max_length=config["max_length"], do_sample=False)
+            out = self.model.generate(**inputs, max_length=config["max_length"], max_new_tokens=None, do_sample=False)
         return out[0].tolist()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-folder", type=Path, default=DIR)
-    parser.add_argument("--snapshot", type=Path, help="local pinned publisher snapshot; must match bundle revision")
+    parser.add_argument("--snapshot", type=Path, help="known pinned Hub cache snapshot; required for historical unpinned Nano metadata")
     parser.add_argument("--mode", choices=("clean", "verbatim"), default="clean")
     parser.add_argument("--language", default="en")
     parser.add_argument("--threads", type=int, default=8)
@@ -277,6 +304,10 @@ def main() -> int:
     W = Weights(args.model_folder)
     if args.command == "check":
         publisher = Publisher(W.config, args.snapshot)
+        identity = {"model": W.config["model"], "revision": W.config["revision"],
+                    "publisher": {"model": publisher.model_id, "revision": publisher.revision},
+                    "max_length": W.config["max_length"], "mode": args.mode, "dither": 0}
+        print(json.dumps(identity), flush=True)
         results = []
         for path in args.wav:
             audio = read_wav(path)
@@ -292,8 +323,7 @@ def main() -> int:
                 results.append(result)
                 print(json.dumps(result), flush=True)
         if args.json:
-            args.json.write_text(json.dumps({"model": W.config["model"], "revision": W.config["revision"],
-                                            "mode": args.mode, "dither": 0, "windows": results}, indent=2))
+            args.json.write_text(json.dumps({**identity, "windows": results}, indent=2))
         return 0 if all(r["match"] for r in results) else 1
     if args.command == "dump":
         audio = read_wav(args.wav)

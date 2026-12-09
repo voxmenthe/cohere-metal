@@ -3,7 +3,7 @@ import CohereMetal
 import Foundation
 
 let usage = """
-cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
+cohere-metal: Cohere Transcribe 2.0 and Nano on the Mac's GPU.
 
   cohere-metal transcribe [--language <code>|auto] [--verbatim] [--timing] [--timestamps | --srt | --vtt] <audio>...
       Prints the transcript of each file (any format macOS can read: wav, m4a, mp3, flac, ...).
@@ -18,7 +18,12 @@ cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
   cohere-metal profile <audio>         GPU time per kernel (one compute pass each, so slower than a real run)
   cohere-metal tsbench --manifest m.jsonl   time with and without --timestamps, clip by clip, alternating
 
-Developer probes: gemmbench, gemvbench, stepbench [cfg...], idlebench <audio> [gap s] [n] (see main.swift).
+Developer probe: gemmbench [--model nano|full] [--window short|typical|near35|partial]
+    [--role subsample|ff-up|ff-down|qkv|conv-gate|attn-out|cross-kv|sub-conv]
+    [--epi 0...5] [--iterations 48] [--validate-only] [--bias yes|no] [--json <path>]
+    One shape per invocation; defaults nano/typical/ff-up. M=38/138/438/33 encoder rows.
+    Epilogues: 0 half store, 1 SwiGLU, 2 GLU, 3 SiLU, 4 scaled residual, 5 float store.
+Other developer probes: gemvbench, stepbench [cfg...], idlebench <audio> [gap s] [n] (see main.swift).
 The model is read from ~/.cache/cohere-metal/nano, or $COHERE_METAL_DIR (make it with tools/export.py).
 COHERE_METAL_ENCODER=ane runs the encoder on the Neural Engine (make encoder.mlmodelc with tools/export_coreml.py).
 It loads in the background; transcribe uses the GPU encoder until then, and the other commands wait for it.
@@ -159,11 +164,11 @@ do {
         let engine = try loadedEngine().engine
         let audio = try readAudio(args[1])
         let n = args.count > 2 ? Int(args[2]) ?? 20 : 20
-        _ = try engine.transcribe(audio, timestamps: timestamps)
+        _ = try engine.transcribe(audio, mode: mode, language: language, timestamps: timestamps)
         var totals: [Double] = []
         var last = Engine.Timing()
         for _ in 0..<n {
-            let result = try engine.transcribe(audio, timestamps: timestamps)
+            let result = try engine.transcribe(audio, mode: mode, language: language, timestamps: timestamps)
             totals.append(result.timing.total + result.alignSeconds)
             last = result.timing
         }
@@ -228,11 +233,11 @@ do {
         guard args.count > 1 else { fail(usage) }
         let engine = try loadedEngine().engine
         let audio = try readAudio(args[1])
-        _ = try engine.transcribe(audio, timestamps: timestamps)
-        _ = try engine.transcribe(audio, timestamps: timestamps)
+        _ = try engine.transcribe(audio, mode: mode, language: language, timestamps: timestamps)
+        _ = try engine.transcribe(audio, mode: mode, language: language, timestamps: timestamps)
         guard let profiler = Profiler(device: engine.device) else { fail("no GPU timestamps on this device") }
         engine.profiler = profiler
-        let t = try engine.transcribe(audio, timestamps: timestamps).timing
+        let t = try engine.transcribe(audio, mode: mode, language: language, timestamps: timestamps).timing
         let rows = profiler.report()
         let total = rows.reduce(0) { $0 + $1.1 }
         print(String(format: "%.1f s audio, %d tokens: GPU busy %.2f ms (profiled run, wall %.2f ms)", Double(audio.count) / 16000, t.tokens,
@@ -268,22 +273,25 @@ do {
                      (on / off - 1) * 100))
 
     case "gemmbench":
-        // Checks and times the sequence matrix multiply (encoder) for each tile and shape.
+        let model = option("--model", in: args) ?? "nano"
+        let window = option("--window", in: args) ?? "typical"
+        let role = option("--role", in: args) ?? "ff-up"
+        guard ["nano", "full"].contains(model), ["short", "typical", "near35", "partial"].contains(window),
+              let iterations = Int(option("--iterations", in: args) ?? "48"), iterations > 0 else { fail("invalid gemmbench model, window or iterations; see help") }
+        let D = model == "nano" ? 768 : 1280
+        let F = 3 * D, M = ["short": 38, "typical": 138, "near35": 438, "partial": 33][window]!
+        let shapes: [String: (Int, Int, Int32)] = ["subsample": (D, 4096, 5), "ff-up": (F, D, 1),
+            "ff-down": (D, F, 4), "qkv": (3 * D, D, 0), "conv-gate": (D, D, 2),
+            "attn-out": (D, D, 4), "cross-kv": (model == "nano" ? 8192 : 16384, D, 0), "sub-conv": (256, 256, 3)]
+        guard let shape = shapes[role] else { fail("invalid gemmbench role; see help") }
+        let epi = option("--epi", in: args).flatMap(Int32.init) ?? shape.2
+        if option("--epi", in: args) != nil && option("--epi", in: args).flatMap(Int32.init) == nil { fail("--epi must be 0...5") }
+        let bias = option("--bias", in: args) ?? (["qkv", "cross-kv"].contains(role) ? "no" : "yes")
+        guard ["yes", "no"].contains(bias) else { fail("--bias must be yes or no") }
         let gpu = try GPU()
-        let quick = args.dropFirst().contains("quick")
-        let m256 = quick ? [608, 4600] : [608, 1200, 4600]
-        for M in m256 {
-            try GemmProbe.run(gpu: gpu, M: M, N: 256, K: 256, epi: 3)
-        }
-        let mEnc = quick ? [38, 75, 269] : [38, 65, 75, 138, 269, 397]
-        let shapes: [(Int, Int, Int32)] = quick
-            ? [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (8192, 768, 0)]
-            : [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5), (2048, 768, 0), (8192, 768, 0)]
-        for M in mEnc {
-            for (N, K, epi) in shapes {
-                try GemmProbe.run(gpu: gpu, M: M, N: N, K: K, epi: epi)
-            }
-        }
+        print("GPU=\(gpu.device.name) model=\(model) window=\(window) role=\(role)")
+        try GemmProbe.run(gpu: gpu, M: role == "sub-conv" ? M * 16 : M, N: shape.0, K: shape.1,
+                          epi: epi, iterations: iterations, validateOnly: args.contains("--validate-only"), hasBias: bias == "yes", jsonPath: option("--json", in: args))
 
     case "gemvbench":
         // Times the int8 matrix-vector kernel (decoder) for each rows-per-simdgroup.

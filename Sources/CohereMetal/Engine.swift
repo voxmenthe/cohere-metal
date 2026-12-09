@@ -8,17 +8,22 @@ public final class Engine {
     /// Where the encoder runs. The decoder always runs on the GPU.
     public enum EncoderBackend: String { case gpu, neuralEngine = "ane" }
 
+    /// Tokens count every emitted token, including rejected retries. Steps count submitted decoder steps
+    /// (already-queued steps after EOS become no-ops); neither count is an accepted-text length.
     public struct Timing {
         public var mel: Double = 0, encoder: Double = 0, decoder: Double = 0, cpuEncode: Double = 0, tokens = 0, steps = 0
+        /// Encoder/front-end work duration including audio copy, before overlap and including rejected retries.
+        public var encoderWork: Double = 0
         public var total: Double { mel + encoder + decoder }
         public init() {}
         mutating func add(_ t: Timing) {
             mel += t.mel; encoder += t.encoder; decoder += t.decoder; cpuEncode += t.cpuEncode
-            tokens += t.tokens; steps += t.steps
+            tokens += t.tokens; steps += t.steps; encoderWork += t.encoderWork
         }
     }
 
     let gpu: GPU
+    private let isM2Ultra: Bool
     public let model: Model
     public var device: MTLDevice { gpu.device }
     private let detok: Detokenizer
@@ -41,7 +46,8 @@ public final class Engine {
     private let x, xn, h, qkv, ah, g, g2, enc: MTLBuffer
     private let encCosSin, decCosSin: MTLBuffer
     // decoder buffers
-    private let crossKV, crossKVW, crossKNW, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state, indirectArgs: MTLBuffer
+    private let crossKVWeights: (buffer: MTLBuffer, offset: Int)
+    private let crossKV, crossKNW, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state, indirectArgs: MTLBuffer
     /// Decoder rows fed per step at most (Kernels.metal MAX_ROWS): the first step feeds the whole prompt.
     static let maxRows = 8
     // The decoder's matrices re-packed at load (see quantizeDecoder), and what each step needs, resolved once.
@@ -59,6 +65,7 @@ public final class Engine {
     public init(folder: URL = Model.defaultFolder, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:],
                 encoder: EncoderBackend = .gpu) throws {
         gpu = try GPU()
+        isM2Ultra = gpu.device.name == "Apple M2 Ultra"
         model = try Model(device: gpu.device, folder: folder)
         cfg = model.config
         guard encoder != .neuralEngine || cfg.encoder.dim == 768 else {
@@ -130,15 +137,25 @@ public final class Engine {
         g2 = bp(maxT3 * D * 2)
         enc = bp(maxT3 * D * 2)
         crossKV = bp(L * maxT3 * 2 * DD * 2)
-        let ckvW = b(L * 2 * DD * D * 2)
+        let layerBytes = 2 * DD * D * MemoryLayout<Float16>.stride
+        let kvOffsets = (0..<L).map { modelRef.offset("dec.\($0).cross.kv.w") }
+        let first = kvOffsets[0]
+        if kvOffsets.enumerated().allSatisfy({ $0.element == first + $0.offset * layerBytes }) {
+            crossKVWeights = (modelRef.buffer, first)
+        } else {
+            // Older exports interleave the layers' K/V matrices with other decoder tensors.
+            let copy = b(L * layerBytes)
+            for (layer, offset) in kvOffsets.enumerated() {
+                memcpy(copy.contents().advanced(by: layer * layerBytes),
+                       modelRef.buffer.contents().advanced(by: offset), layerBytes)
+            }
+            crossKVWeights = (copy, 0)
+        }
         let cknW = b(L * cfg.decoder.head_dim * 4)
         for i in 0..<L {
-            memcpy(ckvW.contents().advanced(by: i * 2 * DD * D * 2),
-                   model.buffer.contents().advanced(by: model.offset("dec.\(i).cross.kv.w")), 2 * DD * D * 2)
             memcpy(cknW.contents().advanced(by: i * cfg.decoder.head_dim * 4),
-                   model.buffer.contents().advanced(by: model.offset("dec.\(i).cross.kn")), cfg.decoder.head_dim * 4)
+                   modelRef.buffer.contents().advanced(by: modelRef.offset("dec.\(i).cross.kn")), cfg.decoder.head_dim * 4)
         }
-        crossKVW = ckvW
         crossKNW = cknW
         let R = Engine.maxRows
         xd = bp(R * DD * 4)
@@ -321,6 +338,7 @@ public final class Engine {
     }
 
     private struct GemmMat {
+        let profileLabel: String
         let wBuf: MTLBuffer, w: Int, b: Int
         let opXS, opS, opM, opL, opXL: GemmOp
 
@@ -351,20 +369,22 @@ public final class Engine {
 
     private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws -> EncoderRefs {
         let c = cfg.encoder, D = c.dim, F = c.ffn, dc = cfg.decoder, DD = dc.dim
-        func gmat(_ wt: String?, wBuf: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
+        func gmat(_ wt: String?, span: (buffer: MTLBuffer, offset: Int)? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
             let paired = epi == .swiglu || epi == .glu
             let hasBias = bias != nil
             func makeOp(_ M: Int) throws -> GemmOp {
-                if let sk = Engine.gemmSplitK(M: M, N: N, K: K, epi: epi) {
+                // Tiny Nano clips did not show a repeatable end-to-end gain over upstream's tiles.
+                let tuned = isM2Ultra && (D != 768 || M > 50)
+                if let sk = gemmSplitK(M: M, N: N, K: K, epi: epi, tuned: tuned) {
                     let pSplit = try gpu.pipeline("gemm_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: epi.rawValue], bools: [1: hasBias])
                     let pRed = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: epi.rawValue], bools: [1: hasBias])
                     return .splitK(split: pSplit, reduce: pRed, tm: sk.tm, tn: sk.tn, sgs: sk.sgs, sk: sk.sk)
                 }
-                let t = Engine.gemmTile(M: M, N: N, K: K, paired: paired)
+                let t = gemmTile(M: M, N: N, K: K, paired: paired, tuned: tuned)
                 let p = try gpu.pipeline("gemm_\(t.0)x\(t.1)_\(t.2)", ints: [0: epi.rawValue], bools: [1: hasBias])
                 return .single(p, tm: t.0, tn: t.1, sgs: t.2)
             }
-            return GemmMat(wBuf: wBuf ?? model.buffer, w: wt.map { model.offset($0) } ?? 0,
+            return GemmMat(profileLabel: "gemm \(epi) \(N)x\(K)", wBuf: span?.buffer ?? model.buffer, w: span?.offset ?? wt.map { model.offset($0) } ?? 0,
                            b: bias.map { model.offset($0) } ?? 0,
                            opXS: try makeOp(38), opS: try makeOp(75), opM: try makeOp(138), opL: try makeOp(400), opXL: try makeOp(4600))
         }
@@ -411,7 +431,7 @@ public final class Engine {
             subOut: try gmat("sub.out.w", "sub.out.b", N: D, K: 4096, epi: .float),
             encOutNorm: model.offset("enc.out_norm"),
             layers: layers,
-            crossKV: try gmat(nil, wBuf: crossKVW, nil, N: dc.layers * 2 * DD, K: D, epi: .store))
+            crossKV: try gmat(nil, span: crossKVWeights, nil, N: dc.layers * 2 * DD, K: D, epi: .store))
     }
 
     // MARK: - public API
@@ -423,19 +443,41 @@ public final class Engine {
         try neural?.wait()
     }
 
-    /// Transcribes 16 kHz mono samples in [-1, 1).
-    public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en") throws -> (text: String, timing: Timing) {
-        let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
-        let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
-        if let neural, neural.ready, chunks.count > 1 { return try transcribePipelined(chunks, mode: mode, language: language) }
-        var timing = Timing()
-        var texts: [String] = []
-        for chunk in chunks {
-            let (text, t) = try transcribeGuarded(chunk, mode: mode, language: language, depth: 0)
-            timing.add(t)
-            if !text.isEmpty { texts.append(text) }
+    /// Total decoder sequence capacity, including the prompt.
+    public var maxSequenceLength: Int { maxLen }
+
+    public func maxWindowTokens(mode: Mode = .clean, language: String = "en") throws -> Int {
+        guard let prompt = cfg.prompts[language]?[mode.rawValue] else {
+            throw EngineError.badModel("unsupported language '\(language)' (exported: \(cfg.prompts.keys.sorted().joined(separator: ", ")))")
         }
-        return (texts.joined(separator: Engine.separator(language)), timing)
+        return maxLen - prompt.count
+    }
+
+    /// Transcribes 16 kHz mono samples in [-1, 1), with the ordinary silence/recovery policy.
+    public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en") throws -> (text: String, timing: Timing) {
+        let result = try transcribeDetailed(audio, mode: mode, language: language)
+        return (result.text, result.timing)
+    }
+
+    /// Detailed native results. Windows cover all input samples exactly once, including skipped audio.
+    /// The engine is single-owner: do not call transcription methods concurrently on one instance.
+    public func transcribeDetailed(_ audio: [Float], mode: Mode = .clean, language: String = "en",
+                                   policy: TranscriptionPolicy = .guarded) throws -> TranscriptionResult {
+        let budget = try maxWindowTokens(mode: mode, language: language)
+        let chunks = Engine.split(audio, config: cfg.mel)
+        let windows: [WindowResult]
+        if let neural, neural.ready, chunks.count > 1 {
+            windows = try transcribePipelined(chunks, mode: mode, language: language, policy: policy)
+        } else {
+            windows = try chunks.map { chunk in
+                let attempts = try transcribeAttempts(chunk, mode: mode, language: language, policy: policy, depth: 0)
+                return WindowResult(sampleRange: chunk.startIndex..<chunk.endIndex, attempts: attempts, separator: Self.separator(language))
+            }
+        }
+        var timing = Timing()
+        for window in windows { timing.add(window.timing) }
+        return TranscriptionResult(text: windows.map(\.text).filter { !$0.isEmpty }.joined(separator: Self.separator(language)),
+                                   timing: timing, windows: windows, maxSequenceLength: maxLen, maxWindowTokens: budget)
     }
 
     /// Runs the model once on a second of silence and drops the text. `transcribe` skips silence, so this is the way
@@ -516,32 +558,35 @@ public final class Engine {
         return split
     }
 
-    /// One chunk, skipped when silent, and decoded again as two halves (split at the quietest point near the middle)
-    /// when the decoder loops or runs to its length cap without an end token.
-    private func transcribeGuarded(_ chunk: ArraySlice<Float>, mode: Mode, language: String, depth: Int) throws -> (String, Timing) {
-        guard Self.peakAmplitude(chunk) >= Self.silencePeakThreshold else { return ("", Timing()) }
-        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language)
-        if needsRecovery(chunk, text: text, hitCap: hitCap, depth: depth) {
-            return try recover(chunk, mode: mode, language: language, depth: depth, spent: t)
+    private func transcribeAttempts(_ chunk: ArraySlice<Float>, mode: Mode, language: String,
+                                    policy: TranscriptionPolicy, depth: Int) throws -> [TranscriptionAttempt] {
+        if frames(chunk.count).T < 2 {
+            return [TranscriptionAttempt(sampleRange: chunk.startIndex..<chunk.endIndex, text: "", tokenIDs: [],
+                                         stopReason: .insufficientAudio, accepted: true, timing: Timing())]
         }
-        return (text, t)
+        if policy == .guarded && Self.peakAmplitude(chunk) < Self.silencePeakThreshold {
+            return [TranscriptionAttempt(sampleRange: chunk.startIndex..<chunk.endIndex, text: "", tokenIDs: [],
+                                         stopReason: .skippedSilence, accepted: true, timing: Timing())]
+        }
+        let attempt = try transcribeAttempt(chunk, mode: mode, language: language)
+        return try resolveAttempt(attempt, chunk: chunk, mode: mode, language: language, policy: policy, depth: depth)
+    }
+
+    private func resolveAttempt(_ attempt: TranscriptionAttempt, chunk: ArraySlice<Float>, mode: Mode, language: String,
+                                policy: TranscriptionPolicy, depth: Int) throws -> [TranscriptionAttempt] {
+        guard policy == .guarded,
+              needsRecovery(chunk, text: attempt.text, hitCap: attempt.stopReason == .lengthLimit, depth: depth) else { return [attempt] }
+        var rejected = attempt
+        rejected.accepted = false
+        let cut = Self.quietMidpoint(chunk, win: cfg.mel.min_energy_window)
+        let left = try transcribeAttempts(chunk[chunk.startIndex..<cut], mode: mode, language: language, policy: policy, depth: depth + 1)
+        let right = try transcribeAttempts(chunk[cut..<chunk.endIndex], mode: mode, language: language, policy: policy, depth: depth + 1)
+        return [rejected] + left + right
     }
 
     func needsRecovery(_ chunk: ArraySlice<Float>, text: String, hitCap: Bool, depth: Int) -> Bool {
         (hitCap || (!text.isEmpty && Self.hasLoop(text))) && depth < Self.maxRecoveryDepth
             && chunk.count >= 2 * Self.minRecoverySplitSamples
-    }
-
-    private func recover(_ chunk: ArraySlice<Float>, mode: Mode, language: String, depth: Int, spent: Timing) throws -> (String, Timing) {
-        let cut = Self.quietMidpoint(chunk, win: cfg.mel.min_energy_window)
-        let (leftText, leftT) = try transcribeGuarded(chunk[chunk.startIndex..<cut], mode: mode, language: language, depth: depth + 1)
-        let (rightText, rightT) = try transcribeGuarded(chunk[cut..<chunk.endIndex], mode: mode, language: language, depth: depth + 1)
-        var total = spent
-        total.add(leftT)
-        total.add(rightT)
-        total.tokens = leftT.tokens + rightT.tokens
-        let combined = [leftText, rightText].filter { !$0.isEmpty }.joined(separator: Engine.separator(language))
-        return (combined, total)
     }
 
     /// Splits long audio at its quietest point near each 35 s boundary, as Cohere's feature extractor does.
@@ -591,23 +636,34 @@ public final class Engine {
     /// They read encoder blocks 8 and 18, which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
     func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil) throws
         -> (String, Timing, Bool) {
+        let attempt = try transcribeAttempt(audio, mode: mode, language: language, heads: heads)
+        return (attempt.text, attempt.timing, attempt.stopReason == .lengthLimit)
+    }
+
+    private func transcribeAttempt(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil) throws
+        -> TranscriptionAttempt {
+        func result(_ ids: [Int], _ timing: Timing, _ reason: StopReason) -> TranscriptionAttempt {
+            TranscriptionAttempt(sampleRange: audio.startIndex..<audio.endIndex, text: detok.decode(ids), tokenIDs: ids,
+                                 stopReason: reason, accepted: true, timing: timing)
+        }
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
-        guard T >= 2 else { return ("", timing, false) }
+        guard T >= 2 else { return result([], timing, .insufficientAudio) }
         if heads == nil, neural?.bucket(for: T) != nil {
             // mel on the GPU, the encoder on the Neural Engine, then back to the GPU for everything after
             let slot = slots[0]
             let t0 = Date()
-            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false) }
+            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return result([], timing, .insufficientAudio) }
             let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language) { _ in }
             let crossKV = d.cb.gpuEndTime - d.cb.gpuStartTime
             timing.mel = e.copy
             timing.encoder = e.seconds - e.copy + crossKV
+            timing.encoderWork = timing.mel + timing.encoder
             timing.decoder = Date().timeIntervalSince(t0) - e.seconds - crossKV
             timing.cpuEncode = d.cpuEncode
             timing.tokens = d.ids.count
             timing.steps = d.steps
-            return (detok.decode(d.ids), timing, d.hitCap)
+            return result(d.ids, timing, d.stopReason)
         }
         let t0 = Date()
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
@@ -619,11 +675,12 @@ public final class Engine {
             heads?.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
         }
         timing.encoder = d.cb.gpuEndTime - d.cb.gpuStartTime  // GPU time of the encoder
+        timing.encoderWork = timing.mel + timing.encoder
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         timing.cpuEncode = d.cpuEncode
         timing.tokens = d.ids.count
         timing.steps = d.steps
-        return (detok.decode(d.ids), timing, d.hitCap)
+        return result(d.ids, timing, d.stopReason)
     }
 
     /// The decoder over one chunk's encoder output in `cross` (T3 rows): `prefix` encodes anything that must run first
@@ -631,7 +688,7 @@ public final class Engine {
     /// Returns the token ids, the first command buffer, the steps encoded, the CPU time spent encoding the first, and
     /// whether the steps ran out before an end token.
     private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, prefix: (Pass) throws -> Void) throws
-        -> (ids: [Int], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool) {
+        -> (ids: [Int], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, stopReason: StopReason) {
         // decoder state
         guard let prompt = cfg.prompts[language]?[mode.rawValue] else {
             let supported = cfg.prompts.keys.sorted().joined(separator: ", ")
@@ -658,8 +715,14 @@ public final class Engine {
         initIndirectArgs(idle: false)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
+        // Drain even on an error before returning shared buffers to the next call.
+        defer { for command in inflight { command.waitUntilCompleted() } }
         while encodedSteps < maxSteps && st[1] == 0 {
-            while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
+            while inflight.count >= 2 {
+                let completed = inflight.removeFirst()
+                completed.waitUntilCompleted()
+                if let error = completed.error { throw error }
+            }
             if st[1] != 0 { break }
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
@@ -670,11 +733,21 @@ public final class Engine {
             inflight.append(cbStep)
             encodedSteps += n
         }
-        for c in inflight { c.waitUntilCompleted() }
-        if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
-        let count = Int(st[0]) + 2
-        let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
-        return (ids, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
+        for command in inflight {
+            command.waitUntilCompleted()
+            if let error = command.error { throw error }
+        }
+        let position = Int(st[0]), count = position + 2
+        guard count > prompt.count, count <= maxLen else {
+            throw EngineError.badModel("invalid decoder output range \(prompt.count)..<\(count)")
+        }
+        let ids = (prompt.count..<count).map { Int(tok[$0]) }
+        guard ids.allSatisfy({ (0..<cfg.decoder.vocab).contains($0) }) else {
+            throw EngineError.badModel("decoder emitted a token outside the vocabulary")
+        }
+        let reason = try Self.decodeStopReason(position: position, done: Int(st[1]), promptCount: prompt.count,
+                                               maxLength: maxLen, tokenIDs: ids, eos: cfg.eos)
+        return (ids, cb, encodedSteps, cpuEncode, reason)
     }
 
     // MARK: - the Neural Engine path
@@ -723,64 +796,93 @@ public final class Engine {
     /// (its mel on a second command queue) while this thread decodes chunk n on the GPU, with two slots of buffers.
     /// `timing` is wall-clock honest: `encoder` counts only the time spent waiting for the encoder, plus the
     /// cross-attention keys and values.
-    private func transcribePipelined(_ chunks: [ArraySlice<Float>], mode: Mode, language: String) throws -> (text: String, timing: Timing) {
+    private func transcribePipelined(_ chunks: [ArraySlice<Float>], mode: Mode, language: String,
+                                     policy: TranscriptionPolicy) throws -> [WindowResult] {
         final class Shared {
-            var results: [Result<(copy: Double, seconds: Double)?, Error>?]
-            var cancelled = false
+            private var results: [Result<(copy: Double, seconds: Double)?, Error>?]
+            private var cancelled = false
+            private let lock = NSLock()
             let ready: [DispatchSemaphore]
             let free = DispatchSemaphore(value: 2)
             let done = DispatchGroup()
             init(_ n: Int) { results = Array(repeating: nil, count: n); ready = (0..<n).map { _ in DispatchSemaphore(value: 0) } }
+            func publish(_ result: Result<(copy: Double, seconds: Double)?, Error>, at index: Int) {
+                lock.lock(); results[index] = result; lock.unlock()
+            }
+            func take(_ index: Int) -> Result<(copy: Double, seconds: Double)?, Error> {
+                lock.lock(); defer { lock.unlock() }; return results[index]!
+            }
+            func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+            func isCancelled() -> Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
         }
         let sh = Shared(chunks.count)
         let melQueue = self.melQueue!
+        // Decide skips before the worker launches: skipped windows do no unreported encoder work.
+        let skipped: [StopReason?] = chunks.map { chunk in
+            if frames(chunk.count).T < 2 { return .insufficientAudio }
+            if policy == .guarded && Self.peakAmplitude(chunk) < Self.silencePeakThreshold { return .skippedSilence }
+            return nil
+        }
         sh.done.enter()
         Thread.detachNewThread { [self] in
             defer { sh.done.leave() }
             for (i, chunk) in chunks.enumerated() {
                 sh.free.wait()
-                if sh.cancelled { return }
-                sh.results[i] = Result { try encodeNeural(chunk, slots[i % 2], queue: melQueue, profiler: nil) }
+                if sh.isCancelled() { return }
+                let result = Result<(copy: Double, seconds: Double)?, Error> {
+                    if skipped[i] != nil { return nil }
+                    return try encodeNeural(chunk, slots[i % 2], queue: melQueue, profiler: nil)
+                }
+                sh.publish(result, at: i)
                 sh.ready[i].signal()
             }
         }
         defer {
-            sh.cancelled = true
+            sh.cancel()
             sh.free.signal(); sh.free.signal()
             sh.done.wait()
         }
-        var timing = Timing()
-        var texts = [String](repeating: "", count: chunks.count)
-        var redo: [(Int, Timing)] = []  // chunks that looped or hit the length cap: decoded again in halves at the end
+        var attempts = [[TranscriptionAttempt]](repeating: [], count: chunks.count)
+        var redo: [Int] = []
         for (i, chunk) in chunks.enumerated() {
             let tw = Date()
             sh.ready[i].wait()
             let waited = Date().timeIntervalSince(tw)
-            guard try sh.results[i]!.get() != nil, Self.peakAmplitude(chunk) >= Self.silencePeakThreshold else {
-                sh.free.signal(); continue
+            let encoded = try sh.take(i).get()
+            if let reason = skipped[i] {
+                attempts[i] = [TranscriptionAttempt(sampleRange: chunk.startIndex..<chunk.endIndex, text: "", tokenIDs: [],
+                                                    stopReason: reason, accepted: true, timing: Timing())]
+                sh.free.signal()
+                continue
             }
+            guard let encoded else { throw EngineError.badModel("Neural Engine did not encode a supported window") }
             let t1 = Date()
             let d = try decode(T3: frames(chunk.count).T3, cross: slots[i % 2].enc, mode: mode, language: language) { _ in }
             sh.free.signal()
             let crossKV = d.cb.gpuEndTime - d.cb.gpuStartTime
             var t = Timing()
             t.encoder = waited + crossKV
+            t.mel = 0 // Copy and encoder latency overlap; work duration is reported independently.
+            t.encoderWork = encoded.seconds + crossKV
             t.decoder = Date().timeIntervalSince(t1) - crossKV
             t.cpuEncode = d.cpuEncode
             t.tokens = d.ids.count
             t.steps = d.steps
-            let text = detok.decode(d.ids)
-            if needsRecovery(chunk, text: text, hitCap: d.hitCap, depth: 0) { redo.append((i, t)); continue }
-            timing.add(t)
-            texts[i] = text
+            let attempt = TranscriptionAttempt(sampleRange: chunk.startIndex..<chunk.endIndex, text: detok.decode(d.ids), tokenIDs: d.ids,
+                                                stopReason: d.stopReason, accepted: true, timing: t)
+            attempts[i] = [attempt]
+            if policy == .guarded && needsRecovery(chunk, text: attempt.text, hitCap: d.stopReason == .lengthLimit, depth: 0) {
+                redo.append(i)
+            }
         }
-        // Every chunk has been encoded by now, so the slots are free for the one-at-a-time path.
-        for (i, spent) in redo {
-            let (text, t) = try recover(chunks[i], mode: mode, language: language, depth: 0, spent: spent)
-            timing.add(t)
-            texts[i] = text
+        // Join the producer before retries reuse its slots; errors also drain via the defer above.
+        sh.done.wait()
+        for i in redo {
+            attempts[i] = try resolveAttempt(attempts[i][0], chunk: chunks[i], mode: mode, language: language, policy: policy, depth: 0)
         }
-        return (texts.filter { !$0.isEmpty }.joined(separator: Engine.separator(language)), timing)
+        return zip(chunks, attempts).map { chunk, records in
+            WindowResult(sampleRange: chunk.startIndex..<chunk.endIndex, attempts: records, separator: Self.separator(language))
+        }
     }
 
     // MARK: - encoding helpers
@@ -789,9 +891,17 @@ public final class Engine {
 
     private func w(_ name: String) -> (MTLBuffer, Int) { (model.buffer, model.offset(name)) }
 
-    /// Tile for the sequence matrix multiply (rows, columns, simdgroups), tuned on Apple M3 Pro (gemmbench).
-    static func gemmTile(M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
-        switch (N, K, paired) {
+    /// Tile (rows, columns, simdgroups). Leave the upstream M3 Pro choices unchanged off M2 Ultra.
+    private func gemmTile(M: Int, N: Int, K: Int, paired: Bool, tuned: Bool) -> (Int, Int, Int) {
+        if tuned {
+            switch (N, K, paired) {
+            case (16384, 1280, false) where M > 110: return (32, 64, 2)
+            case (8192, 768, false) where M <= 190: return (16, 32, 2)
+            case (2304, 768, false) where M > 190: return (16, 32, 2)
+            default: break
+            }
+        }
+        return switch (N, K, paired) {
         case (256, 256, false): M <= 2000 ? (16, 32, 4) : (64, 64, 8)
         case (768, 4096, false): (16, 32, 2)
         case (2304, 768, true): M <= 110 ? (16, 64, 4) : (16, 128, 4)
@@ -806,7 +916,20 @@ public final class Engine {
     }
 
     /// Split-K configuration when splitting K beats single-pass GEMM (uses dead `sub0` scratch; never for crossKV).
-    private static func gemmSplitK(M: Int, N: Int, K: Int, epi: Epi) -> (tm: Int, tn: Int, sgs: Int, sk: Int)? {
+    private func gemmSplitK(M: Int, N: Int, K: Int, epi: Epi, tuned: Bool) -> (tm: Int, tn: Int, sgs: Int, sk: Int)? {
+        if tuned {
+            switch (N, K, epi) {
+            case (3840, 1280, .swiglu), (2304, 768, .swiglu):
+                return (16, 32, 2, M <= 190 ? 4 : 2)
+            case (1280, 3840, .residual), (768, 2304, .residual), (1280, 4096, .float):
+                return (16, 32, 2, 4)
+            case (768, 4096, .float):
+                return M > 50 && M <= 190 ? (16, 64, 4, 4) : (16, 32, 2, 4)
+            case (3840, 1280, .store), (2304, 768, .store):
+                return M <= 190 ? (16, 32, 2, 4) : nil
+            default: break
+            }
+        }
         switch (N, K, epi) {
         case (768, 4096, .float):
             if M <= 50 { return (16, 32, 2, 4) }
@@ -825,19 +948,12 @@ public final class Engine {
         }
     }
 
-    /// Every (shape, epilogue, bias) the encoder multiplies with, for compiling pipelines up front.
-    private var gemmShapes: [(N: Int, K: Int, epi: Epi, bias: Bool)] {
-        let D = cfg.encoder.dim, F = cfg.encoder.ffn
-        return [(256, 256, .silu, true), (D, 4096, .float, true), (F, D, .swiglu, true), (D, F, .residual, true), (3 * D, D, .store, false),
-                (D, D, .residual, true), (D, D, .glu, true), (cfg.decoder.layers * 2 * cfg.decoder.dim, D, .store, false)]
-    }
-
-    private func gemm(_ pass: Pass, _ label: String, x: (MTLBuffer, Int), mat: GemmMat, out: (MTLBuffer, Int),
+    private func gemm(_ pass: Pass, x: (MTLBuffer, Int), mat: GemmMat, out: (MTLBuffer, Int),
                       M: Int, N: Int, K: Int, scale: Float = 1) {
         var params = (Int32(M), Int32(N), Int32(K), scale)
         switch mat.pick(M) {
         case let .splitK(pSplit, pRed, tm, tn, sgs, sk):
-            var e = pass.begin(label)
+            var e = pass.begin(mat.profileLabel)
             e.setComputePipelineState(pSplit)
             e.setBuffer(x.0, offset: x.1, index: 0)
             e.setBuffer(mat.wBuf, offset: mat.w, index: 1)
@@ -845,7 +961,7 @@ public final class Engine {
             e.setBytes(&params, length: 16, index: 3)
             e.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: sk),
                                    threadsPerThreadgroup: MTLSize(width: 32 * sgs, height: 1, depth: 1))
-            e = pass.begin(label)
+            e = pass.begin(mat.profileLabel)
             e.setComputePipelineState(pRed)
             e.setBuffer(sub0, offset: 0, index: 0)
             e.setBuffer(model.buffer, offset: mat.b, index: 1)
@@ -854,7 +970,7 @@ public final class Engine {
             e.dispatchThreads(MTLSize(width: N / 4, height: M, depth: 1),
                               threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         case let .single(p, tm, tn, sgs):
-            let e = pass.begin(label)
+            let e = pass.begin(mat.profileLabel)
             e.setComputePipelineState(p)
             e.setBuffer(x.0, offset: x.1, index: 0)
             e.setBuffer(mat.wBuf, offset: mat.w, index: 1)
@@ -997,20 +1113,20 @@ public final class Engine {
             e.dispatchThreadgroups(MTLSize(width: 1, height: (Fi / 2) / 4, depth: To), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
         dw(sub0, sub1, Ti: T1, To: T2, Fi: 64, wOff: encRefs.subDw1W, bOff: encRefs.subDw1B)
-        gemm(pass, "gemm silu 256x256", x: (sub1, 0), mat: encRefs.subPw1, out: (sub1p, 0), M: T2 * 32, N: 256, K: 256)
+        gemm(pass, x: (sub1, 0), mat: encRefs.subPw1, out: (sub1p, 0), M: T2 * 32, N: 256, K: 256)
         dw(sub1p, sub2, Ti: T2, To: T3, Fi: 32, wOff: encRefs.subDw2W, bOff: encRefs.subDw2B)
-        gemm(pass, "gemm silu 256x256", x: (sub2, 0), mat: encRefs.subPw2, out: (sub2p, 0), M: T3 * 16, N: 256, K: 256)
-        gemm(pass, "gemm float 768x4096", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
+        gemm(pass, x: (sub2, 0), mat: encRefs.subPw2, out: (sub2p, 0), M: T3 * 16, N: 256, K: 256)
+        gemm(pass, x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
 
         var tBytes = Int32(T3)
         for (i, l) in encRefs.layers.enumerated() {
             // feed-forward 1 (half step)
             rmsnorm(pass, x: x, wOff: l.normFF1, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm swiglu 2304x768", x: (xn, 0), mat: l.ff1Gu, out: (h, 0), M: T3, N: F, K: D)
-            gemm(pass, "gemm residual 768x2304", x: (h, 0), mat: l.ff1Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
+            gemm(pass, x: (xn, 0), mat: l.ff1Gu, out: (h, 0), M: T3, N: F, K: D)
+            gemm(pass, x: (h, 0), mat: l.ff1Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
             // self-attention
             rmsnorm(pass, x: x, wOff: l.normSelfAtt, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm store 2304x768", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
+            gemm(pass, x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
             normRope(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
                        qwOff: l.attnQn, kwOff: l.attnKn, rope: true, eps: c.eps)
             e = pass.begin("attn_enc")
@@ -1019,10 +1135,10 @@ public final class Engine {
             e.setBuffer(ah, offset: 0, index: 1)
             e.setBytes(&tBytes, length: 4, index: 2)
             e.dispatchThreadgroups(MTLSize(width: (T3 + 31) / 32, height: c.heads, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            gemm(pass, "gemm residual 768x768", x: (ah, 0), mat: l.attnO, out: (x, 0), M: T3, N: D, K: D)
+            gemm(pass, x: (ah, 0), mat: l.attnO, out: (x, 0), M: T3, N: D, K: D)
             // convolution module
             rmsnorm(pass, x: x, wOff: l.normConv, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm glu 768x768", x: (xn, 0), mat: l.convPw1, out: (g, 0), M: T3, N: D, K: D)
+            gemm(pass, x: (xn, 0), mat: l.convPw1, out: (g, 0), M: T3, N: D, K: D)
             e = pass.begin("dwconv_silu")
             e.setComputePipelineState(encRefs.dwconvSilu)
             e.setBuffer(g, offset: 0, index: 0)
@@ -1031,11 +1147,11 @@ public final class Engine {
             e.setBuffer(g2, offset: 0, index: 3)
             e.setBytes(&tBytes, length: 4, index: 4)
             e.dispatchThreadgroups(MTLSize(width: D / 256, height: (T3 + 3) / 4, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            gemm(pass, "gemm residual 768x768", x: (g2, 0), mat: l.convPw2, out: (x, 0), M: T3, N: D, K: D)
+            gemm(pass, x: (g2, 0), mat: l.convPw2, out: (x, 0), M: T3, N: D, K: D)
             // feed-forward 2 (half step)
             rmsnorm(pass, x: x, wOff: l.normFF2, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm swiglu 2304x768", x: (xn, 0), mat: l.ff2Gu, out: (h, 0), M: T3, N: F, K: D)
-            gemm(pass, "gemm residual 768x2304", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
+            gemm(pass, x: (xn, 0), mat: l.ff2Gu, out: (h, 0), M: T3, N: F, K: D)
+            gemm(pass, x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
             heads?.capture(pass, layer: i, x: x, rows: T3)
         }
         rmsnorm(pass, x: x, wOff: encRefs.encOutNorm, y: enc, rows: T3, D: D, eps: c.eps)
@@ -1045,7 +1161,7 @@ public final class Engine {
     /// clip: one merged GEMM, then the key norm and a transpose into the head-first layout the decoder reads.
     private func encodeCrossKV(_ pass: Pass, from enc: MTLBuffer, T3: Int) {
         let D = cfg.encoder.dim, dc = cfg.decoder, DD = dc.dim
-        gemm(pass, "gemm store \(dc.layers * 2 * DD)x\(D)", x: (enc, 0), mat: encRefs.crossKV, out: (sub0, 0), M: T3, N: dc.layers * 2 * DD, K: D)
+        gemm(pass, x: (enc, 0), mat: encRefs.crossKV, out: (sub0, 0), M: T3, N: dc.layers * 2 * DD, K: D)
         let e = pass.begin("cross_kv_norm_transpose")
         e.setComputePipelineState(encRefs.crossKVNormTranspose)
         e.setBuffer(sub0, offset: 0, index: 0)
@@ -1223,17 +1339,7 @@ public final class Engine {
 
     /// Compiles every pipeline up front so the first transcription doesn't pay for it.
     private func warmPipelines() throws {
-        for shape in gemmShapes {
-            for M in [38, 75, 138, 400, 4600] {
-                if let sk = Engine.gemmSplitK(M: M, N: shape.N, K: shape.K, epi: shape.epi) {
-                    _ = try gpu.pipeline("gemm_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
-                    _ = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
-                } else {
-                    let (tm, tn, sgs) = Engine.gemmTile(M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu)
-                    _ = try gpu.pipeline("gemm_\(tm)x\(tn)_\(sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
-                }
-            }
-        }
+        // resolveEncoder builds all single-pass and split-K pipelines for the selected device during init.
         let kernels = encoderKernelNames
         for name in ["rmsnorm_rows", kernels.normRope, kernels.attention, kernels.depthwise, "sub_conv0", "sub_dw",
                      "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",

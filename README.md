@@ -1,14 +1,12 @@
 # cohere-metal
 
-[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) running on your Mac's GPU, on hand-written Metal kernels. There's no PyTorch, Core ML or MLX at runtime, unless you opt in to the [Neural Engine encoder](#the-neural-engine-encoder). It's Swift, about 1,000 lines of Metal, and one weights file.
-
-On an M5 Pro it transcribes LibriSpeech test-clean at **397x real time** with a **1.77% word error rate**. That's the same accuracy as Cohere's own PyTorch code, and **5.9x faster**. A typical 6-second sentence comes back in about **15 ms**.
+Run [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2.15B) or [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) on Apple Silicon with Swift and Metal. The GPU path needs neither PyTorch, Core ML, MLX nor AV at runtime. Pick a model by selecting its exported folder; both use the same CLI and Swift API.
 
 This is an unofficial port and isn't affiliated with Cohere. Cohere Labs made the model and released it under Apache 2.0.
 
-## Results
+## Upstream Nano results
 
-LibriSpeech test-clean: 2,620 clips, 5.4 hours of read English speech. Measured on a MacBook Pro (M5 Pro, 24 GB, macOS 27.2) that was also running other apps. Each clip is timed from samples in memory to finished text, one clip at a time, with no batching.
+These are the upstream Nano measurements, not full-model or M2 Ultra results. LibriSpeech test-clean: 2,620 clips, 5.4 hours of read English speech. Measured on a MacBook Pro (M5 Pro, 24 GB, macOS 27.2) that was also running other apps. Each clip is timed from samples in memory to finished text, one clip at a time, with no batching.
 
 | Engine | WER | Speed (RTFx) | Per clip (median) | Per clip (p95) |
 |---|---|---|---|---|
@@ -28,49 +26,58 @@ Parakeet's model card reports 1.69% on this set, using NVIDIA's own code and nor
 - **Per clip**: the median and 95th-percentile time for one clip. The median clip is 5.8 s long, and the longest is 35 s (59 ms with `cohere-metal bench`).
 - **Versions**: transformers 5.27.0.dev0, torch 2.15.0, FluidAudio 0.17.7.
 
-The 4-bit decoder scores exactly the same as the 8-bit one, and runs 13% faster.
+On this LibriSpeech run the 4-bit Nano decoder scored the same as the 8-bit one and ran 13% faster; this does not imply identical tokens or accuracy on other recordings.
 
 Run `bench/librispeech.sh --pytorch` to reproduce all of this on your own Mac.
 
 ## Quick start
 
-You need macOS 26 or later on Apple Silicon, and Xcode 26 or later (it was built and tested with Xcode 27.1 and Swift 6.4). The one-time export also needs Python (tested with 3.12).
+Use macOS 26 or later on Apple Silicon with a Metal 4 SDK. The GPU release also builds with the Apple command line tools (Swift 6.4.2 on the M2 Ultra). Python and PyTorch are only needed for export and the reference checker.
 
 ```bash
-git clone https://github.com/BradleyFarquharson/cohere-metal && cd cohere-metal
+git clone --branch transcribe-2-framework https://github.com/voxmenthe/cohere-metal && cd cohere-metal
 
-# 1. Export the model once (downloads about 0.9 GB from Hugging Face and writes 871 MB to ~/.cache/cohere-metal/nano)
+# 1. Export to a new folder once; keep existing bundles intact.
 python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt
-.venv/bin/python tools/export.py
+.venv/bin/python tools/export.py                   # Nano: ~/.cache/cohere-metal/nano
+FULL_EXPORT="$HOME/.cache/cohere-metal/full"
+.venv/bin/python tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0 --out "$FULL_EXPORT"
 
-# 2. Build and transcribe
+# 2. Build once. The stock CLI can transcribe with either model.
 swift build -c release
 .build/release/cohere-metal transcribe recording.m4a
+COHERE_METAL_DIR="$FULL_EXPORT" COHERE_METAL_INT4=none .build/release/cohere-metal transcribe --verbatim recording.m4a
 ```
 
 The CLI reads anything macOS can decode, including wav, m4a, mp3, flac and aiff. Recordings longer than 35 s are split at their quietest points, the same way Cohere's own code does it. Use `--verbatim` to keep fillers and false starts, and `--timing` to see where the time goes.
 
-The first run after a build takes a few seconds longer while macOS compiles the kernels for your GPU. After that, loading takes well under a second.
+Export pins: Nano `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`; full `48365bd792a8542f8a833ee468c261106a9dc80d`. The new bundles include a SHA-256 manifest and map approximately 871 MiB or 4,113 MiB, respectively. First-use pipeline compilation, disk cache state, and decoder repacking affect load time separately from transcription. `COHERE_METAL_INT4=none` selects int8 for all decoder roles; `all` selects int4.
 
 ## Use it from Swift
 
 ```swift
 // Package.swift
-.package(url: "https://github.com/BradleyFarquharson/cohere-metal", branch: "main")
+.package(url: "https://github.com/voxmenthe/cohere-metal", branch: "transcribe-2-framework")
 // target dependency: .product(name: "CohereMetal", package: "cohere-metal")
 
 import CohereMetal
 
 let engine = try Engine()                                   // loads ~/.cache/cohere-metal/nano
 let (text, timing) = try engine.transcribe(samples)         // 16 kHz mono Float samples in [-1, 1)
-let (raw, _) = try engine.transcribe(samples, mode: .verbatim)
+let full = try Engine(folder: fullExportURL, int4: [])      // all-int8 decoder
+let raw = try full.transcribeDetailed(samples, mode: .verbatim, policy: .rawSingleAttempt)
+for window in raw.windows {
+    print(window.sampleRange, window.tokenCount, window.stopReason.rawValue, window.text)
+}
 ```
 
-An `Engine` handles one transcription at a time. Make one when your app starts and keep it.
+An `Engine` handles one transcription at a time. Make one when your app starts and keep it. For repeatable builds, pin the commit you tested with SwiftPM's `revision:` requirement.
+
+The text API uses the guarded policy: it skips silence and may replace a looping or capped window with smaller attempts. The detailed API retains those attempts, including their timings and rejection status. Its raw policy makes one attempt per sufficiently long window without silence suppression or retry. Ranges are contiguous, in input-sample coordinates; an input shorter than two mel frames reports `insufficient_audio`. Token counts exclude the prompt and include EOS when emitted. An EOS on the last permitted token is not a length-limit hit. The 512-position capacity includes the prompt (506 new tokens for English verbatim).
 
 ## Word timestamps
 
-The model times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. They read the same encoder pass that transcribes, so there's no second model and no second pass.
+Nano only: the full model rejects timestamp requests rather than using Nano-specific heads. Nano times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. They read the same encoder pass that transcribes, so there's no second model and no second pass.
 
 ```bash
 .build/release/cohere-metal transcribe --timestamps meeting.m4a   # JSON: {"text", "words": [{"text", "start", "end"}, ...]}
@@ -100,7 +107,7 @@ The model has two halves: an encoder that reads the whole clip at once, and a de
 - **Encoder on the matrix units.** Multiplies across the whole sequence use Metal 4 tensor ops, which run on the GPU's matrix hardware. The bias, activation and residual add are done on the result while it is still in registers, so nothing makes an extra trip through memory. The encoder stays in fp16.
 - **Decoder at 4 bits.** Generating each token means reading every decoder weight, so the decoder is limited by memory bandwidth. Its matrices are re-packed to 4-bit groups when the model loads, which reads 37% fewer bytes per token than int8 at the same accuracy. The matrix-vector kernels keep many loads in flight.
 - **The CPU never holds up the GPU.** Decoder steps are queued well ahead. The next token is chosen on the GPU, and the position and end-of-text flag live there too. The CPU only checks between batches of steps whether the text has ended.
-- **No copies.** The weights file is memory-mapped straight into one GPU buffer.
+- **Mapped weights.** A new export stores the decoder’s folded cross-attention matrices next to one another. The merged multiply reads that span directly; older noncontiguous bundles take a one-time copy. This avoids allocating 12 MiB (Nano) or 40 MiB (full) at startup. Decoder quantization and the small converted tables still allocate memory.
 - **Exact folds at export.** BatchNorm folds into the convolution before it. Q, K and V become one matrix. The cross-attention keys and values absorb the encoder-to-decoder projection. Each of these is exact up to rounding.
 
 `cohere-metal profile <audio>` shows GPU time per kernel.
@@ -111,7 +118,7 @@ Apple GPUs lower their clocks after a few seconds of idle. The first clip after 
 
 ## The Neural Engine encoder
 
-The encoder can run on the Neural Engine instead of the GPU, through Core ML. The decoder stays on the GPU. This is opt-in, and the GPU stays the default, because on an M5 Pro the Neural Engine is a little slower:
+Nano’s encoder can run on the Neural Engine instead of the GPU, through Core ML. The full model supports the GPU encoder only. The decoder stays on the GPU. This is opt-in, and the GPU stays the default, because on an M5 Pro the Neural Engine is a little slower:
 
 - **Same accuracy.** On LibriSpeech test-clean it scores 1.83% against the GPU's 1.82%, and writes the same text on 2,561 of the 2,620 clips. The rest are close calls between two words that tip the other way.
 - **About 20% slower overall.** LibriSpeech runs at about 80% of the GPU's speed, and a 10-second clip takes about 32 ms instead of 25 ms.
@@ -135,14 +142,14 @@ try engine.waitForNeuralEngine()                  // optional: block until it's 
 
 ## Checking it's the same model
 
-`tools/reference.py check <wav>` runs a plain fp32 PyTorch forward pass over the exported weights and compares its tokens with Cohere's own implementation. The LibriSpeech table above compares the finished engine with Cohere's code on 2,620 clips.
+`tools/reference.py check <wav>` runs a plain fp32 PyTorch forward pass over the exported weights and compares its tokens with Cohere's own implementation. Use `--model-folder DIR --mode verbatim check CLIP.wav` to choose a bundle and prompt. Use 16 kHz mono PCM16, with no filtering. The checker turns dither off, compares token IDs per window, and exits nonzero on disagreement. `dump CLIP.wav OUT.npz` writes intermediate arrays, including the merged cross-attention and last decoder layer. For an old Nano bundle that did not record a SHA, pass the pinned publisher directory with `--snapshot`. The LibriSpeech table above compares the **upstream Nano** engine with Cohere's code on 2,620 clips.
 
 ## Limits
 
 - **Languages.** The export builds prompts for all 14 of the model's languages and `auto` (`--language de`, or `language: "de"` in Swift). Accuracy is measured on English only; German, French and Japanese were spot-checked. Word timestamps split words at spaces, so they work for every language but Chinese and Japanese, which transformers times token by token.
 - **Timestamps for its own transcripts only.** The model can also time a transcript you already have (forced alignment); the engine doesn't offer that yet.
 - **No streaming.** It transcribes whole clips. At these speeds you can re-run on the growing clip if you want live text.
-- **Tested on one Mac**, an M5 Pro. Other Apple Silicon chips that run macOS 26 should work, but the kernel tile sizes were tuned on this one.
+- **Device tuning.** The M2 Ultra uses measured encoder tiles for the two supported models. Other devices retain upstream tile choices. Upstream Nano benchmark results on an M5 Pro should not be extrapolated to the full model.
 
 ## Layout
 

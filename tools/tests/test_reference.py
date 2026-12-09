@@ -6,6 +6,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
+import torch
 
 SPEC = importlib.util.spec_from_file_location("reference", Path(__file__).resolve().parents[1] / "reference.py")
 reference = importlib.util.module_from_spec(SPEC)
@@ -21,11 +22,43 @@ class ReferenceContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             reference.prompt_ids({"prompts": flat}, "clean", "fr")
 
-    def test_publisher_rejects_unpinned_or_mismatched_snapshot_before_loading(self):
+    def test_legacy_publisher_requires_explicit_correct_pinned_snapshot(self):
+        model = "CohereLabs/cohere-transcribe-2.0-nano"
+        revision = reference.REVISIONS[model]
+        legacy = {"model": model, "revision": model.split("/")[1],
+                  "prompts": {"clean": [1], "verbatim": [2]}}
+        snapshot = Path("models--CohereLabs--cohere-transcribe-2.0-nano/snapshots") / revision
+        self.assertEqual(reference.publisher_identity(legacy, snapshot), (model, revision))
+        self.assertEqual(legacy["revision"], model.split("/")[1])
         with self.assertRaises(ValueError):
-            reference.Publisher({"revision": "main"})
+            reference.publisher_identity(legacy, None)
+        for bad in (snapshot.with_name("a" * 40), Path("wrong/snapshots") / revision,
+                    Path("models--CohereLabs--cohere-transcribe-2.0/snapshots") / revision):
+            with self.assertRaises(ValueError):
+                reference.publisher_identity(legacy, bad)
         with self.assertRaises(ValueError):
-            reference.Publisher({"revision": "a" * 40}, Path("b" * 40))
+            reference.publisher_identity(dict(legacy, revision="main"), snapshot)
+        for mid, rev in reference.REVISIONS.items():
+            self.assertEqual(reference.publisher_identity({"model": mid, "revision": rev}, None), (mid, rev))
+
+    def test_decoder_total_budget_includes_prompt_and_final_eos(self):
+        class TinyWeights(dict):
+            config = {"max_length": 512, "eos": 0,
+                      "decoder": {"dim": 2, "heads": 1, "kv_heads": 1, "head_dim": 2,
+                                  "eps": 1e-5, "layers": 0}}
+        weights = TinyWeights({"dec.embed": torch.tensor([[1., 1.], [2., 2.]]),
+                               "dec.norm": torch.ones(2)})
+        prompt = [1] * 6
+        ids = reference.decode(weights, torch.ones(1, 2), prompt)
+        self.assertEqual(len(ids), 512)
+        self.assertEqual(len(ids) - len(prompt), 506)
+        self.assertNotEqual(ids[-1], weights.config["eos"])
+        weights.config = dict(weights.config, max_length=7, eos=1)
+        ids = reference.decode(weights, torch.ones(1, 2), prompt)
+        self.assertEqual(len(ids), 7)
+        self.assertEqual(ids[-1], 1)
+        with self.assertRaises(ValueError):
+            reference.decode(weights, torch.ones(1, 2), [1] * 7)
 
     def test_wav_contract(self):
         with tempfile.TemporaryDirectory() as tmp:
